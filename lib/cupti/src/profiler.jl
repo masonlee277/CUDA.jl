@@ -93,6 +93,14 @@ function acquire_clocks(ctx::CuContext, mode::CUpti_ClockControl_Mode)
         end
         res = unchecked_cuptiClockControlLock(ctx, mode)
         res == CUPTI_ERROR_NOT_SUPPORTED && return false
+        if res == CUPTI_ERROR_UNKNOWN
+            # CUPTI 13.5 reports this when locking to the base frequency while the driver
+            # restricts profiling to administrators (locking to the boost frequency reports
+            # `CUPTI_ERROR_INSUFFICIENT_PRIVILEGES`). carry on, so that callers that need
+            # those privileges run into the actual error.
+            @warn "Could not lock the GPU's clocks, continuing with unlocked clocks. This may be caused by the NVIDIA driver restricting profiling to administrators."
+            return false
+        end
         res == CUPTI_SUCCESS || throw_api_error(res)
         clock_device[] = dev
         clock_users[] = 1
@@ -131,6 +139,7 @@ when `f` returns or throws.
 
 `f` runs with unlocked clocks when the device or CUPTI doesn't support clock control (see
 [`CUPTI.clock_status`](@ref)), and on MIG instances, which can't lock their GPU's clocks.
+It also does so, with a warning, when CUPTI fails to lock the clocks with an unknown error.
 Calls that overlap in this process (nested, or in other tasks) share the lock the first
 one took, in its `mode`, and can't lock the clocks of another device. Clocks that CUPTI
 reports as locked, e.g. by another process, are left alone: CUPTI doesn't track whose lock
