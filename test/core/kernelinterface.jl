@@ -117,6 +117,56 @@ end
     @test Array(A) == 1:4
 end
 
+function ki_register_heavy!(out, a, b)
+    i = KI.get_global_id().x
+    if i <= length(out)
+        @inbounds begin
+            x = a[i]
+            y = b[i]
+            v01 = sin(x + 1f0 * y);  v02 = cos(x + 2f0 * y)
+            v03 = sin(x + 3f0 * y);  v04 = cos(x + 4f0 * y)
+            v05 = sin(x + 5f0 * y);  v06 = cos(x + 6f0 * y)
+            v07 = sin(x + 7f0 * y);  v08 = cos(x + 8f0 * y)
+            v09 = sin(x + 9f0 * y);  v10 = cos(x + 10f0 * y)
+            v11 = sin(x + 11f0 * y); v12 = cos(x + 12f0 * y)
+            v13 = sin(x + 13f0 * y); v14 = cos(x + 14f0 * y)
+            v15 = sin(x + 15f0 * y); v16 = cos(x + 16f0 * y)
+            v17 = exp(v01 + v02);    v18 = exp(v03 + v04)
+            v19 = exp(v05 + v06);    v20 = exp(v07 + v08)
+            v21 = exp(v09 + v10);    v22 = exp(v11 + v12)
+            v23 = exp(v13 + v14);    v24 = exp(v15 + v16)
+            out[i] = (v01 * v17 + v02 * v18) + (v03 * v19 + v04 * v20) +
+                     (v05 * v21 + v06 * v22) + (v07 * v23 + v08 * v24) +
+                     (v09 * v17 + v10 * v18) + (v11 * v19 + v12 * v20) +
+                     (v13 * v21 + v14 * v22) + (v15 * v23 + v16 * v24)
+        end
+    end
+    return
+end
+
+@testset "maxregs" begin
+    @test CUDABackend().maxregs === nothing
+    @test CUDABackend(false, false, false, false).maxregs === nothing
+    a = CuArray(Float32[0.1, 0.2, 0.3, 0.4])
+    b = CuArray(Float32[0.05, 0.1, 0.15, 0.2])
+    out_default = similar(a)
+    out_capped = similar(a)
+
+    k_default = KI.@launch CUDABackend() launch=false ki_register_heavy!(out_default, a, b)
+    k_capped = KI.@launch CUDABackend(; maxregs=32) launch=false ki_register_heavy!(out_capped, a, b)
+    @test CUDA.registers(k_default.kern.kernel) > 32
+    @test CUDA.registers(k_capped.kern.kernel) <= 32
+
+    # Explicit compiler kwarg overrides backend.maxregs
+    tt = Tuple{map(typeof, (cudaconvert(out_capped), cudaconvert(a), cudaconvert(b)))...}
+    k_override = KI.kernel_function(CUDABackend(; maxregs=64), ki_register_heavy!, tt; maxregs=32)
+    @test CUDA.registers(k_override.kern.kernel) <= 32
+
+    k_default(out_default, a, b; ndrange=4)
+    k_capped(out_capped, a, b; ndrange=4)
+    @test Array(out_capped) == Array(out_default)
+end
+
 # unlike `device!`, `KI.device!` leaves the device that new tasks start on alone
 @testset "task-local device!" begin
     backend = CUDABackend()

@@ -12,26 +12,41 @@ import Adapt
 ## back-end
 
 """
-    CUDABackend(; prefer_blocks=false, always_inline=false, fastmath=false, rdc=false)
+    CUDABackend(; prefer_blocks=false, always_inline=false, fastmath=false, rdc=false,
+                  maxregs=nothing)
 
 KernelAbstractions backend for CUDA. `fastmath=true` enables the same floating-point
 optimizations as `@cuda fastmath=true`, including flushing `Float32` subnormals to zero.
 The default follows Julia's `--math-mode` setting. `rdc=true` compiles kernels as
-relocatable device code, like `@cuda rdc=true`.
+relocatable device code, like `@cuda rdc=true`. `maxregs` caps the number of registers
+allocated per thread, like `@cuda maxregs=...` (`nothing` leaves it uncapped).
 """
 struct CUDABackend <: KI.Backend
     prefer_blocks::Bool
     always_inline::Bool
     fastmath::Bool
     rdc::Bool
+    maxregs::Union{Nothing,Int}
+
+    function CUDABackend(prefer_blocks::Bool, always_inline::Bool, fastmath::Bool,
+                         rdc::Bool, maxregs::Union{Nothing,Integer})
+        if maxregs !== nothing
+            (!(maxregs isa Bool) && maxregs > 0) ||
+                throw(ArgumentError("`maxregs` must be `nothing` or a positive integer, got $(repr(maxregs))"))
+            maxregs = Int(maxregs)
+        end
+        return new(prefer_blocks, always_inline, fastmath, rdc, maxregs)
+    end
 end
 
 CUDABackend(; prefer_blocks=false, always_inline=false,
-              fastmath=Base.JLOptions().fast_math == 1, rdc=false) =
-    CUDABackend(prefer_blocks, always_inline, fastmath, rdc)
+              fastmath=Base.JLOptions().fast_math == 1, rdc=false, maxregs=nothing) =
+    CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs)
 CUDABackend(prefer_blocks, always_inline) = CUDABackend(; prefer_blocks, always_inline)
 CUDABackend(prefer_blocks, always_inline, fastmath) =
     CUDABackend(; prefer_blocks, always_inline, fastmath)
+CUDABackend(prefer_blocks, always_inline, fastmath, rdc) =
+    CUDABackend(; prefer_blocks, always_inline, fastmath, rdc)
 
 @inline KI.allocate(::CUDABackend, ::Type{T}, dims::Tuple; unified::Bool = false) where T = CuArray{T, length(dims), unified ? UnifiedMemory : default_memory}(undef, dims)
 
@@ -120,9 +135,16 @@ end
 
 function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=nothing, kwargs...) where {F,TT}
     cf = cudaconvert(f)
-    kernel = cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
-                        alias_invariant=CUDACore.ARGUMENT_INVARIANT_LOADS[],
-                        alias_key=CUDACore.default_alias_key(typeof(cf), tt), kwargs...)
+    alias_invariant = CUDACore.ARGUMENT_INVARIANT_LOADS[]
+    alias_key = CUDACore.default_alias_key(typeof(cf), tt)
+    maxregs = backend.maxregs
+    kernel = if maxregs === nothing
+        cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
+                   alias_invariant, alias_key, kwargs...)
+    else
+        cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
+                   maxregs, alias_invariant, alias_key, kwargs...)
+    end
     KI.Kernel(backend, CompiledKernel(kernel, f))
 end
 
