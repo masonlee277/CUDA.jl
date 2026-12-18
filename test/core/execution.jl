@@ -1985,4 +1985,248 @@ end
             @test alloc_sda(dummy, sdas20) == 0
         end
     end
+
+    @testset "selective invariant loads" begin
+        @eval struct AliasReadOnlyTable{A}
+            data::A
+        end
+        @eval Base.@propagate_inbounds Base.getindex(t::AliasReadOnlyTable, i) = t.data[i]
+        @eval Base.@propagate_inbounds Base.setindex!(t::AliasReadOnlyTable, v, i) = (t.data[i] = v; t)
+        @eval CUDACore.alias_invariant(::Type{<:AliasReadOnlyTable}) = true
+
+        @eval struct AliasReadOnlyLeaf{T,S,A}
+            ptr::Core.LLVMPtr{T,A}
+        end
+        @eval Base.@propagate_inbounds Base.getindex(x::AliasReadOnlyLeaf{T}, i::Integer) where {T} =
+            unsafe_load(x.ptr, i, Val(Base.datatype_alignment(T)))
+        @eval CUDACore.alias_pointer_offset(::Type{<:AliasReadOnlyLeaf{<:Any,<:Any,CUDACore.AS.Global}}) = 0
+        @eval @inline function CUDACore.alias_extent(x::AliasReadOnlyLeaf{T,S,CUDACore.AS.Global}) where {T,S}
+            start = UInt(x.ptr)
+            return start, start + UInt(prod(S) * CUDACore.aligned_sizeof(T))
+        end
+        @eval CUDACore.alias_invariant(::Type{<:AliasReadOnlyLeaf{<:Any,<:Any,CUDACore.AS.Global}}) = true
+
+        @eval struct AliasPairF32
+            a::Float32
+            b::Float32
+        end
+
+        function stencil_and_table(out, f3d, table1d)
+            ix = threadIdx().x
+            iy = threadIdx().y
+            iz = blockIdx().x
+            @inbounds begin
+                s = f3d[ix, iy, iz] + f3d[ix + 1, iy, iz] + f3d[ix, iy + 1, iz]
+                out[ix, iy, iz] = s * table1d[iz]
+            end
+            return
+        end
+
+        function aliased_marked_read(out, f, table)
+            i = threadIdx().x
+            @inbounds begin
+                out[i] = 3f0
+                w = table[i]
+                out[i] = f[i] + w
+            end
+            return
+        end
+
+        function two_marked_aliased(out, m_write, m_read)
+            i = threadIdx().x
+            @inbounds begin
+                m_write[i] = 5f0
+                v = m_read[i]
+                out[i] = v + 1f0
+            end
+            return
+        end
+
+        function const_struct_kernel(out, c_pairs, f_plain)
+            i = threadIdx().x
+            @inbounds begin
+                p = c_pairs[i]
+                out[i] = p.a + p.b + f_plain[i]
+            end
+            return
+        end
+
+        function big20_selective(arrs)
+            i = threadIdx().x
+            @inbounds arrs[1][i] = arrs[2][i] + arrs[20][i]
+            return
+        end
+
+        function sqrt_and_table(out, f, tbl)
+            i = threadIdx().x
+            @inbounds out[i] = sqrt(f[i]) + tbl[i]
+            return
+        end
+
+        count_nc(ptx) = length(collect(eachmatch(r"ld\.global\.nc\.", ptx)))
+        count_plain(ptx) = length(collect(eachmatch(r"ld\.global\.(?!nc\.)", ptx)))
+
+        Base.invokelatest() do
+            @test !CUDACore.alias_invariant(CuDeviceVector{Float32, CUDACore.AS.Global})
+            @test CUDACore.alias_invariant(CUDACore.Const{Float32, 1, CUDACore.AS.Global})
+            @test CUDACore.alias_invariant(AliasReadOnlyTable{CuDeviceVector{Float32, CUDACore.AS.Global}})
+            @test CUDACore.alias_invariant(AliasReadOnlyLeaf{Float32, (8,), CUDACore.AS.Global})
+
+            # mixed 3D stencil (unmarked) + 1D read-only table (marked) with global flag off
+            out3d = CUDA.zeros(Float32, 4, 4, 4)
+            f3d = CUDA.ones(Float32, 5, 5, 4)
+            t1d_arr = CUDA.fill(2f0, 4)
+            t1d = AliasReadOnlyTable(cudaconvert(t1d_arr))
+            dargs = (cudaconvert(out3d), cudaconvert(f3d), t1d)
+            key = CUDACore.alias_key(stencil_and_table, dargs)
+            @test key != 0
+
+            src = CUDACore.GPUCompiler.methodinstance(typeof(stencil_and_table), typeof(dargs))
+            job = CUDACore.GPUCompiler.CompilerJob(src, CUDACore.compiler_config(device(); alias_key=key))
+            @test CUDACore.GPUCompiler.kernel_argument_invariant_loads(job) == [3]
+
+            # wrapper opt-in: 1 ld.global.nc for table1d, 3 plain ld.global for 3D stencil
+            io_ll = IOBuffer()
+            CUDA.code_llvm(io_ll, stencil_and_table, typeof(dargs);
+                           kernel=true, raw=true, debuginfo=:none, alias_key=key)
+            ir = String(take!(io_ll))
+            @test length(collect(eachmatch(r"\bload float\b", ir))) == 4
+            @test length(collect(eachmatch(r"!invariant\.load", ir))) == 1
+
+            io_ptx = IOBuffer()
+            CUDA.code_ptx(io_ptx, stencil_and_table, typeof(dargs); kernel=true, alias_key=key)
+            ptx = String(take!(io_ptx))
+            @test count_nc(ptx) == 1
+            @test count_plain(ptx) == 3
+
+            # GPU execution matches expected stencil * table
+            @cuda threads=(4, 4) blocks=4 stencil_and_table(out3d, f3d, t1d)
+            @test all(==(6f0), Array(out3d))
+
+            # global override alias_invariant=true still marks all unwritten loads
+            io_all = IOBuffer()
+            CUDA.code_ptx(io_all, stencil_and_table, typeof(dargs);
+                          kernel=true, alias_key=key, alias_invariant=true)
+            ptx_all = String(take!(io_all))
+            @test count_nc(ptx_all) == 4
+            @test count_plain(ptx_all) == 0
+
+            # disabled alias_key=0 emits no ld.global.nc
+            io_off = IOBuffer()
+            CUDA.code_ptx(io_off, stencil_and_table, typeof(dargs);
+                          kernel=true, alias_key=UInt64(0))
+            @test count_nc(String(take!(io_off))) == 0
+
+            # direct leaf opt-in (AliasReadOnlyLeaf)
+            leaf_t1d = AliasReadOnlyLeaf{Float32,(4,),CUDACore.AS.Global}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(t1d_arr)))
+            dargs_leaf = (cudaconvert(out3d), cudaconvert(f3d), leaf_t1d)
+            key_leaf = CUDACore.alias_key(stencil_and_table, dargs_leaf)
+            io_leaf = IOBuffer()
+            CUDA.code_ptx(io_leaf, stencil_and_table, typeof(dargs_leaf);
+                          kernel=true, alias_key=key_leaf)
+            ptx_leaf = String(take!(io_leaf))
+            @test count_nc(ptx_leaf) == 1
+            @test count_plain(ptx_leaf) == 3
+
+            # CUDACore.Const with struct eltype (falls back from ldg to unsafe_load)
+            v_out = CUDA.zeros(Float32, 32)
+            v_pairs = CuArray(fill(AliasPairF32(1f0, 2f0), 32))
+            v_plain = CUDA.ones(Float32, 32)
+            dargs_c = (cudaconvert(v_out), Base.Experimental.Const(cudaconvert(v_pairs)),
+                       cudaconvert(v_plain))
+            key_c = CUDACore.alias_key(const_struct_kernel, dargs_c)
+            io_c = IOBuffer()
+            CUDA.code_ptx(io_c, const_struct_kernel, typeof(dargs_c); kernel=true, alias_key=key_c)
+            ptx_c = String(take!(io_c))
+            @test count_nc(ptx_c) == 2
+            @test count_plain(ptx_c) == 1
+
+            # soundness 1: marked table aliases written output (f disjoint) -> 0 ld.global.nc
+            dargs_al = (cudaconvert(v_out), cudaconvert(v_plain),
+                        AliasReadOnlyTable(cudaconvert(v_out)))
+            key_al = CUDACore.alias_key(aliased_marked_read, dargs_al)
+            @test key_al != 0
+            src_al = CUDACore.GPUCompiler.methodinstance(typeof(aliased_marked_read), typeof(dargs_al))
+            job_al = CUDACore.GPUCompiler.CompilerJob(src_al, CUDACore.compiler_config(device(); alias_key=key_al))
+            @test CUDACore.GPUCompiler.kernel_argument_invariant_loads(job_al) === false
+            io_al = IOBuffer()
+            CUDA.code_ptx(io_al, aliased_marked_read, typeof(dargs_al); kernel=true, alias_key=key_al)
+            @test count_nc(String(take!(io_al))) == 0
+            fill!(v_out, 0f0)
+            @cuda threads=32 aliased_marked_read(v_out, v_plain, AliasReadOnlyTable(cudaconvert(v_out)))
+            @test all(==(4f0), Array(v_out))
+
+            # soundness 2: two marked tables alias and one is written -> GPUCompiler blocks !invariant.load
+            v_m = CUDA.zeros(Float32, 32)
+            dm = AliasReadOnlyTable(cudaconvert(v_m))
+            dargs_m = (cudaconvert(v_out), dm, dm)
+            key_m = CUDACore.alias_key(two_marked_aliased, dargs_m)
+            @test key_m != 0
+            src_m = CUDACore.GPUCompiler.methodinstance(typeof(two_marked_aliased), typeof(dargs_m))
+            job_m = CUDACore.GPUCompiler.CompilerJob(src_m, CUDACore.compiler_config(device(); alias_key=key_m))
+            @test CUDACore.GPUCompiler.kernel_argument_invariant_loads(job_m) == [2]
+            io_m = IOBuffer()
+            CUDA.code_ptx(io_m, two_marked_aliased, typeof(dargs_m); kernel=true, alias_key=key_m)
+            @test count_nc(String(take!(io_m))) == 0
+            fill!(v_out, 0f0)
+            fill!(v_m, 0f0)
+            @cuda threads=32 two_marked_aliased(v_out, dm, dm)
+            @test all(==(6f0), Array(v_out))
+
+            # soundness 3: marked table aliases an unwritten unmarked array (out disjoint) -> 0 ld.global.nc
+            dargs_unw = (cudaconvert(v_out), cudaconvert(v_plain),
+                         AliasReadOnlyTable(cudaconvert(v_plain)))
+            key_unw = CUDACore.alias_key(aliased_marked_read, dargs_unw)
+            @test key_unw != 0
+            src_unw = CUDACore.GPUCompiler.methodinstance(typeof(aliased_marked_read), typeof(dargs_unw))
+            job_unw = CUDACore.GPUCompiler.CompilerJob(src_unw, CUDACore.compiler_config(device(); alias_key=key_unw))
+            @test CUDACore.GPUCompiler.kernel_argument_invariant_loads(job_unw) === false
+            io_unw = IOBuffer()
+            CUDA.code_ptx(io_unw, aliased_marked_read, typeof(dargs_unw); kernel=true, alias_key=key_unw)
+            @test count_nc(String(take!(io_unw))) == 0
+
+            # HostKernel respecializes cleanly from disjoint (ld.global.nc) to aliased (coherent)
+            v_tbl = CUDA.fill(10f0, 32)
+            k_sel = @cuda launch=false aliased_marked_read(v_out, v_plain,
+                                                           AliasReadOnlyTable(cudaconvert(v_tbl)))
+            @test k_sel.alias_key != 0
+            fill!(v_out, 0f0)
+            k_sel(v_out, v_plain, AliasReadOnlyTable(cudaconvert(v_tbl)); threads=32)
+            @test all(==(11f0), Array(v_out))
+            fill!(v_out, 0f0)
+            k_sel(v_out, v_plain, AliasReadOnlyTable(cudaconvert(v_out)); threads=32)
+            @test all(==(4f0), Array(v_out))
+
+            # kernel with parameterized cold throw thunk (sqrt) still emits ld.global.nc for marked table
+            v_four = CUDA.fill(4f0, 32)
+            dargs_sq = (cudaconvert(v_out), cudaconvert(v_four),
+                        AliasReadOnlyTable(cudaconvert(v_tbl)))
+            key_sq = CUDACore.alias_key(sqrt_and_table, dargs_sq)
+            @test key_sq != 0
+            io_sq = IOBuffer()
+            CUDA.code_ptx(io_sq, sqrt_and_table, typeof(dargs_sq); kernel=true, alias_key=key_sq)
+            ptx_sq = String(take!(io_sq))
+            @test count_nc(ptx_sq) == 1
+            @test count_plain(ptx_sq) == 1
+            fill!(v_out, 0f0)
+            @cuda threads=32 sqrt_and_table(v_out, v_four, AliasReadOnlyTable(cudaconvert(v_tbl)))
+            @test all(==(12f0), Array(v_out))
+
+            # large kernel (L = 20, ALL_DISJOINT_KEY): only leaf 20 gets ld.global.nc
+            arrs20 = ntuple(_ -> CUDA.zeros(Float32, 32), 20)
+            darrs20 = (ntuple(j -> cudaconvert(arrs20[j]), 19)...,
+                       AliasReadOnlyTable(cudaconvert(arrs20[20])))
+            key20 = CUDACore.alias_key(big20_selective, (darrs20,))
+            @test key20 == CUDACore.ALL_DISJOINT_KEY
+            src20 = CUDACore.GPUCompiler.methodinstance(typeof(big20_selective), Tuple{typeof(darrs20)})
+            job20 = CUDACore.GPUCompiler.CompilerJob(src20, CUDACore.compiler_config(device(); alias_key=key20))
+            @test CUDACore.GPUCompiler.kernel_argument_invariant_loads(job20) == [20]
+            io20 = IOBuffer()
+            CUDA.code_ptx(io20, big20_selective, Tuple{typeof(darrs20)}; kernel=true, alias_key=key20)
+            ptx20 = String(take!(io20))
+            @test count_nc(ptx20) == 1
+            @test count_plain(ptx20) == 1
+        end
+    end
 end

@@ -27,31 +27,42 @@ const ARGUMENT_INVARIANT_LOADS = Ref(false)
 @inline alias_pointer_offset(::Type) = nothing
 @inline alias_pointer_offset(::Type{<:CuDeviceArray{<:Any,<:Any,AS.Global}}) = 0
 
+# whether loads from a leaf device-array type (or any leaf nested inside a wrapper type)
+# may be marked `!invariant.load` (`ld.global.nc`) when the kernel does not write to its
+# alias class.
+@inline alias_invariant(::Type) = false
+@inline alias_invariant(::Type{<:Const{<:Any,<:Any,AS.Global}}) = true
+
 # the device arrays in the global address space that are reachable through the fields of
-# an argument of type `T`: their field path and the byte offset of their pointer.
-function alias_leaves!(leaves, @nospecialize(T), path, offset)
+# an argument of type `T`: their field path, pointer byte offset, and invariant-load flag.
+function _alias_leaves!(leaves, @nospecialize(T), path, offset, invariant::Bool)
     T isa DataType && isconcretetype(T) || return leaves
+    inv = invariant || alias_invariant(T)
     ptr_offset = alias_pointer_offset(T)
     if ptr_offset !== nothing
-        push!(leaves, (path, offset + Int(ptr_offset)))
+        push!(leaves, (path, offset + Int(ptr_offset), inv))
     elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr)
         for i in 1:fieldcount(T)
-            alias_leaves!(leaves, fieldtype(T, i), (path..., i), offset + Int(fieldoffset(T, i)))
+            _alias_leaves!(leaves, fieldtype(T, i), (path..., i),
+                           offset + Int(fieldoffset(T, i)), inv)
+        end
+    end
+    return leaves
+end
+
+function _alias_leaves(@nospecialize(sig))
+    leaves = Tuple{Int,Tuple,Int,Bool}[]
+    for (i, T) in enumerate(sig.parameters)
+        for (path, offset, inv) in _alias_leaves!(Tuple{Tuple,Int,Bool}[], T, (), 0, false)
+            push!(leaves, (i, path, offset, inv))
         end
     end
     return leaves
 end
 
 # the leaves of every argument in a signature `Tuple{F, args...}`, as `(arg, path, offset)`
-function alias_leaves(@nospecialize(sig))
-    leaves = Tuple{Int,Tuple,Int}[]
-    for (i, T) in enumerate(sig.parameters)
-        for (path, offset) in alias_leaves!([], T, (), 0)
-            push!(leaves, (i, path, offset))
-        end
-    end
-    return leaves
-end
+alias_leaves(@nospecialize(sig)) =
+    Tuple{Int,Tuple,Int}[(arg, path, offset) for (arg, path, offset, _) in _alias_leaves(sig)]
 
 # the bytes `[start, stop)` a device array covers, including the selector bytes of
 # isbits-union arrays. custom device-array types extending `alias_pointer_offset` must
@@ -203,15 +214,31 @@ end
 function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::AnyCUDAJob))
     key = job.config.params.alias_key
     key == 0 && return nothing
-    # `compile` runs in `_initialization_world`, so invoke `alias_leaves` in `job.world`
+    # `compile` runs in `_initialization_world`, so invoke `_alias_leaves` in `job.world`
     # to see `alias_pointer_offset` methods defined by downstream packages.
-    leaves = Base.invoke_in_world(job.world, alias_leaves, job.source.specTypes)
+    leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
     if key == ALL_DISJOINT_KEY
-        return [(arg, offset, j) for (j, (arg, _, offset)) in enumerate(leaves)]
+        return [(arg, offset, j) for (j, (arg, _, offset, _)) in enumerate(leaves)]
     end
     return [(arg, offset, Int((key >> (4 * (j - 1))) & 0xf) + 1)
-            for (j, (arg, _, offset)) in enumerate(leaves)]
+            for (j, (arg, _, offset, _)) in enumerate(leaves)]
 end
 
-GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::AnyCUDAJob)) =
-    job.config.params.alias_invariant
+function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::AnyCUDAJob))
+    job.config.params.alias_invariant && return true
+    key = job.config.params.alias_key
+    key == 0 && return false
+    leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
+    any(last, leaves) || return false
+    if key == ALL_DISJOINT_KEY
+        return Int[j for (j, (_, _, _, inv)) in enumerate(leaves) if inv]
+    end
+    # only mark a class invariant when every leaf in the class opted in
+    class_inv = Dict{Int,Bool}()
+    for (j, (_, _, _, inv)) in enumerate(leaves)
+        c = Int((key >> (4 * (j - 1))) & 0xf) + 1
+        class_inv[c] = get(class_inv, c, true) & inv
+    end
+    classes = Int[c for (c, inv) in class_inv if inv]
+    return isempty(classes) ? false : sort!(classes)
+end
