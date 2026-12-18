@@ -17,6 +17,11 @@ using CUDA
                                                   typeof(identity), Tuple{Float32})
         @test job.config.params.rdc == rdc
     end
+    for maxregs in (nothing, 32)
+        job = EnzymeCore.compiler_job_from_backend(CUDABackend(; maxregs),
+                                                  typeof(identity), Tuple{Float32})
+        @test job.config.target.maxregs == maxregs
+    end
 end
 
 @testset "Make_zero" begin

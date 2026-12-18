@@ -74,6 +74,31 @@ KA.@kernel function add_denormals!(a, b)
     @inbounds a[i] += b[i]
 end
 
+KA.@kernel function register_heavy!(out, a, b)
+    i = KA.@index(Global)
+    @inbounds begin
+        x = a[i]
+        y = b[i]
+        v01 = sin(x + 1f0 * y);  v02 = cos(x + 2f0 * y)
+        v03 = sin(x + 3f0 * y);  v04 = cos(x + 4f0 * y)
+        v05 = sin(x + 5f0 * y);  v06 = cos(x + 6f0 * y)
+        v07 = sin(x + 7f0 * y);  v08 = cos(x + 8f0 * y)
+        v09 = sin(x + 9f0 * y);  v10 = cos(x + 10f0 * y)
+        v11 = sin(x + 11f0 * y); v12 = cos(x + 12f0 * y)
+        v13 = sin(x + 13f0 * y); v14 = cos(x + 14f0 * y)
+        v15 = sin(x + 15f0 * y); v16 = cos(x + 16f0 * y)
+        v17 = exp(v01 + v02);    v18 = exp(v03 + v04)
+        v19 = exp(v05 + v06);    v20 = exp(v07 + v08)
+        v21 = exp(v09 + v10);    v22 = exp(v11 + v12)
+        v23 = exp(v13 + v14);    v24 = exp(v15 + v16)
+        s = (v01 * v17 + v02 * v18) + (v03 * v19 + v04 * v20) +
+            (v05 * v21 + v06 * v22) + (v07 * v23 + v08 * v24) +
+            (v09 * v17 + v10 * v18) + (v11 * v19 + v12 * v20) +
+            (v13 * v21 + v14 * v22) + (v15 * v23 + v16 * v24)
+        out[i] = s
+    end
+end
+
 @testset "fastmath" begin
     # Fast math flushes Float32 subnormals (add.ftz.f32). Switch back to IEEE mode too,
     # to check that compilation caches the option.
@@ -84,6 +109,33 @@ end
         kernel(a, b; ndrange=2, workgroupsize)
         @test Array(a) == (fastmath ? zeros(Float32, 2) : Array(b))
     end
+end
+
+@testset "maxregs" begin
+    @test CUDABackend().maxregs === nothing
+    @test CUDABackend(false, false, false, false).maxregs === nothing
+    @test CUDABackend(; maxregs=32).maxregs === 32
+    @test CUDABackend(; maxregs=Int32(32)).maxregs === 32
+    @test_throws ArgumentError CUDABackend(; maxregs=0)
+    @test_throws ArgumentError CUDABackend(; maxregs=-1)
+    @test_throws ArgumentError CUDABackend(; maxregs=false)
+    @test_throws ArgumentError CUDABackend(; maxregs=true)
+
+    a = CuArray(Float32[0.1, 0.2, 0.3, 0.4])
+    b = CuArray(Float32[0.05, 0.1, 0.15, 0.2])
+    out_default = similar(a)
+    out_capped = similar(a)
+
+    k_default = register_heavy!(CUDABackend())
+    k_capped = register_heavy!(CUDABackend(; maxregs=32))
+    k_default(out_default, a, b; ndrange=4)
+    k_capped(out_capped, a, b; ndrange=4)
+    @test Array(out_capped) == Array(out_default)
+
+    ptx_default = sprint(io -> CUDA.@device_code_ptx io=io k_default(out_default, a, b; ndrange=4))
+    ptx_capped = sprint(io -> CUDA.@device_code_ptx io=io k_capped(out_capped, a, b; ndrange=4))
+    @test !occursin(".maxnreg", ptx_default)
+    @test occursin(".maxnreg 32", ptx_capped)
 end
 
 KA.@kernel function store_global_linear!(A)
