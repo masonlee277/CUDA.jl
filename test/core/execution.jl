@@ -1644,6 +1644,9 @@ end
     @test alias_key(a, a) == 0
     @test alias_key(view(a, 1:16), view(a, 17:32)) == alias_key(a, b)
     @test alias_key(view(a, 1:17), view(a, 17:32)) == 0
+    # heterogeneous nested tuples preserve all leaves
+    @test alias_key((1, a), (2.0, b)) == alias_key(a, b)
+    @test alias_key((1, a), (2.0, a)) == 0
 
     # a kernel specialized for disjoint arguments is respecialized for aliased ones
     k = @cuda launch=false store_then_load(a, b)
@@ -1654,4 +1657,332 @@ end
     @test all(==(2f0), Array(a))
     @cuda threads=32 store_then_load(b, b)
     @test all(==(2f0), Array(b))
+
+    @testset "many array arguments" begin
+        function tuple_store_then_load(arrs)
+            i = threadIdx().x
+            @inbounds begin
+                arrs[1][i] = 1f0
+                v = arrs[2][i]
+                arrs[1][i] = v + 1f0
+            end
+            return
+        end
+
+        function tuple_load_store_load(arrs)
+            i = threadIdx().x
+            @inbounds begin
+                v1 = arrs[2][i]
+                arrs[1][i] = 1f0
+                v2 = arrs[2][i]
+                arrs[1][i] = v1 + v2
+            end
+            return
+        end
+
+        function alloc_alias_key(f::F, dargs) where {F}
+            CUDACore.alias_key(f, dargs)
+            @allocated CUDACore.alias_key(f, dargs)
+        end
+
+        # exact boundary L = 16 (4-bit partial aliasing) vs L = 17 (all-disjoint fast path)
+        arrs16 = ntuple(_ -> CUDA.zeros(Float32, 32), CUDACore.MAX_ALIAS_LEAVES)
+        dargs16 = cudaconvert((arrs16,))
+        k16 = CUDACore.alias_key(tuple_store_then_load, dargs16)
+        @test k16 != 0 && k16 != CUDACore.ALL_DISJOINT_KEY
+        @test (k16 & 0xf) == 0
+        partial16 = (arrs16[1], arrs16[1], arrs16[3:end]...)
+        dpartial16 = cudaconvert((partial16,))
+        kp16 = CUDACore.alias_key(tuple_store_then_load, dpartial16)
+        @test kp16 != 0 && kp16 != CUDACore.ALL_DISJOINT_KEY
+        src16 = CUDACore.GPUCompiler.methodinstance(typeof(tuple_store_then_load), typeof(dpartial16))
+        job16 = CUDACore.GPUCompiler.CompilerJob(src16, CUDACore.compiler_config(device(); alias_key=kp16))
+        @test [c for (_, _, c) in CUDACore.GPUCompiler.kernel_argument_alias_classes(job16)] == vcat([1, 1], 2:15)
+
+        arrs17 = ntuple(_ -> CUDA.zeros(Float32, 32), CUDACore.MAX_ALIAS_LEAVES + 1)
+        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((arrs17,))) == CUDACore.ALL_DISJOINT_KEY
+        partial17 = (arrs17[1], arrs17[1], arrs17[3:end]...)
+        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((partial17,))) == 0
+
+        for L in (20, 40, CUDACore.MAX_DISJOINT_LEAVES)
+            arrs = ntuple(_ -> CUDA.zeros(Float32, 32), L)
+            dargs = cudaconvert((arrs,))
+            key = CUDACore.alias_key(tuple_store_then_load, dargs)
+            @test key == CUDACore.ALL_DISJOINT_KEY
+            @test alloc_alias_key(tuple_store_then_load, dargs) == 0
+
+            src = CUDACore.GPUCompiler.methodinstance(typeof(tuple_store_then_load), typeof(dargs))
+            cfg = CUDACore.compiler_config(device(); alias_key=key)
+            job = CUDACore.GPUCompiler.CompilerJob(src, cfg)
+            classes = CUDACore.GPUCompiler.kernel_argument_alias_classes(job)
+            @test length(classes) == L
+            @test [c for (_, _, c) in classes] == collect(1:L)
+
+            # overlapping pair safely falls back to 0 (no unsound noalias)
+            aliased = ntuple(j -> j == L ? arrs[1] : arrs[j], L)
+            @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((aliased,))) == 0
+        end
+
+        # partial overlap, adjacent slices, and empty slices at L = 20
+        arrs20 = ntuple(_ -> CUDA.zeros(Float32, 32), 20)
+        partial_ov = (view(a, 1:17), view(a, 17:32), arrs20[3:20]...)
+        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((partial_ov,))) == 0
+        adjacent = (view(a, 1:16), view(a, 17:32), arrs20[3:20]...)
+        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((adjacent,))) == CUDACore.ALL_DISJOINT_KEY
+        with_empty = (a, view(a, 5:4), arrs20[3:20]...)
+        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((with_empty,))) == CUDACore.ALL_DISJOINT_KEY
+
+        # LLVM IR uses scoped noalias and eliminates the redundant load at L = 20
+        # (holds under both default bounds and --check-bounds=yes)
+        tt20 = typeof(cudaconvert((arrs20,)))
+        io0 = IOBuffer()
+        CUDA.code_llvm(io0, tuple_load_store_load, tt20;
+                       kernel=true, raw=true, debuginfo=:none, alias_key=UInt64(0))
+        ir0 = String(take!(io0))
+        @test !occursin("!alias.scope", ir0)
+        @test length(collect(eachmatch(r"\bload float\b", ir0))) == 2
+
+        io = IOBuffer()
+        CUDA.code_llvm(io, tuple_load_store_load, tt20;
+                       kernel=true, raw=true, debuginfo=:none, alias_key=CUDACore.ALL_DISJOINT_KEY)
+        ir = String(take!(io))
+        @test occursin("!alias.scope", ir)
+        @test occursin("!noalias", ir)
+        @test length(collect(eachmatch(r"\bload float\b", ir))) == 1
+
+        # execution and respecialization at L = 20 (resetting output so aliased check discriminates)
+        k20 = @cuda launch=false tuple_store_then_load(arrs20)
+        @test k20.alias_key == CUDACore.ALL_DISJOINT_KEY
+        fill!(arrs20[1], 0f0)
+        fill!(arrs20[2], 0f0)
+        k20(arrs20; threads=32)
+        @test all(==(1f0), Array(arrs20[1]))
+        aliased20 = (arrs20[1], arrs20[1], arrs20[3:20]...)
+        fill!(arrs20[1], 0f0)
+        k20(aliased20; threads=32)
+        @test all(==(2f0), Array(arrs20[1]))
+
+        # HostKernel compiled for aliased (key == 0) remains sound when launched with disjoint args
+        k20_aliased = @cuda launch=false tuple_store_then_load(aliased20)
+        @test k20_aliased.alias_key == 0
+        fill!(arrs20[1], 0f0)
+        fill!(arrs20[2], 0f0)
+        k20_aliased(arrs20; threads=32)
+        @test all(==(1f0), Array(arrs20[1]))
+        fill!(arrs20[1], 0f0)
+        k20_aliased(aliased20; threads=32)
+        @test all(==(2f0), Array(arrs20[1]))
+
+        # above MAX_DISJOINT_LEAVES safely returns 0
+        arrs_over = ntuple(_ -> CUDA.zeros(Float32, 32), CUDACore.MAX_DISJOINT_LEAVES + 1)
+        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((arrs_over,))) == 0
+    end
+
+    @testset "isbits-Union fields and non-global address spaces" begin
+        @eval struct AliasMaybeGlobal{T}
+            x::Union{Nothing, CuDeviceVector{T, CUDACore.AS.Global}}
+        end
+
+        function maybe_store_then_load(m, y, x)
+            i = threadIdx().x
+            @inbounds begin
+                y[i] = 1f0
+                v = x[i]
+                y[i] = v + 1f0
+            end
+            return
+        end
+
+        Base.invokelatest() do
+            c = CUDA.zeros(Float32, 32)
+            m = AliasMaybeGlobal{Float32}(cudaconvert(c))
+            @test isbitstype(typeof(m))
+            da, db = cudaconvert(a), cudaconvert(b)
+
+            # Union field is skipped by both alias_leaves and alias_key (no nibble shift)
+            @test CUDACore.alias_leaves(Tuple{typeof(maybe_store_then_load), typeof(m), typeof(da), typeof(db)}) ==
+                  [(3, (), 0), (4, (), 0)]
+            @test CUDACore.alias_key(maybe_store_then_load, (m, da, da)) == 0
+            @test CUDACore.alias_key(maybe_store_then_load, (m, da, db)) == alias_key(a, b)
+
+            k_maybe = @cuda launch=false maybe_store_then_load(m, a, a)
+            @test k_maybe.alias_key == 0
+            fill!(a, 0f0)
+            k_maybe(m, a, a; threads=32)
+            @test all(==(2f0), Array(a))
+
+            # AS.Shared and AS.Local CuDeviceArrays mixed with AS.Global are ignored
+            s_arr = CuDeviceVector{Float32, CUDACore.AS.Shared}(
+                reinterpret(Core.LLVMPtr{Float32, CUDACore.AS.Shared}, C_NULL), (32,))
+            l_arr = CuDeviceVector{Float32, CUDACore.AS.Local}(
+                reinterpret(Core.LLVMPtr{Float32, CUDACore.AS.Local}, C_NULL), (32,))
+            @test CUDACore.alias_leaves(Tuple{typeof(dummy), typeof(s_arr), typeof(l_arr), typeof(da), typeof(db)}) ==
+                  [(4, (), 0), (5, (), 0)]
+            @test CUDACore.alias_key(dummy, (s_arr, l_arr, da, db)) == alias_key(a, b)
+            @test CUDACore.alias_key(dummy, (s_arr, l_arr, da, da)) == 0
+        end
+    end
+
+    @testset "custom device array alias hook" begin
+        @eval struct AliasStaticArray{T,N,S,A}
+            ptr::Core.LLVMPtr{T,A}
+        end
+        @eval Base.@propagate_inbounds Base.getindex(x::AliasStaticArray{T}, i::Integer) where {T} =
+            unsafe_load(x.ptr, i)
+        @eval Base.@propagate_inbounds Base.setindex!(x::AliasStaticArray{T}, v, i::Integer) where {T} =
+            (unsafe_store!(x.ptr, convert(T, v), i); x)
+        @eval CUDACore.alias_pointer_offset(::Type{AliasStaticArray{T,N,S,CUDACore.AS.Global}}) where {T,N,S} = 0
+        @eval @inline function CUDACore.alias_extent(x::AliasStaticArray{T,N,S,CUDACore.AS.Global}) where {T,N,S}
+            start = UInt(x.ptr)
+            return start, start + UInt(prod(S) * CUDACore.aligned_sizeof(T))
+        end
+
+        @eval struct AliasOffsetWrapper{A}
+            tag::Int
+            data::A
+        end
+
+        @eval struct AliasPtrSecond{T,S,A}
+            tag::Int
+            ptr::Core.LLVMPtr{T,A}
+        end
+        @eval Base.@propagate_inbounds Base.getindex(x::AliasPtrSecond{T}, i::Integer) where {T} =
+            unsafe_load(x.ptr, i)
+        @eval Base.@propagate_inbounds Base.setindex!(x::AliasPtrSecond{T}, v, i::Integer) where {T} =
+            (unsafe_store!(x.ptr, convert(T, v), i); x)
+        @eval CUDACore.alias_pointer_offset(T::Type{<:AliasPtrSecond{<:Any,<:Any,CUDACore.AS.Global}}) =
+            Int(fieldoffset(T, 2))
+        @eval @inline function CUDACore.alias_extent(x::AliasPtrSecond{T,S,CUDACore.AS.Global}) where {T,S}
+            start = UInt(x.ptr)
+            return start, start + UInt(prod(S) * CUDACore.aligned_sizeof(T))
+        end
+
+        function wrapped_store_then_load(wy, wx)
+            i = threadIdx().x
+            @inbounds begin
+                wy.data[i] = 1f0
+                v = wx.data[i]
+                wy.data[i] = v + 1f0
+            end
+            return
+        end
+
+        Base.invokelatest() do
+            @test sizeof(AliasStaticArray{Float32,1,(32,),CUDACore.AS.Global}) == 8
+
+            da = AliasStaticArray{Float32,1,(32,),CUDACore.AS.Global}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(a)))
+            db = AliasStaticArray{Float32,1,(32,),CUDACore.AS.Global}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(b)))
+            da_lo = AliasStaticArray{Float32,1,(16,),CUDACore.AS.Global}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(a, 1)))
+            da_hi = AliasStaticArray{Float32,1,(16,),CUDACore.AS.Global}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(a, 17)))
+            da_ov = AliasStaticArray{Float32,1,(17,),CUDACore.AS.Global}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(a, 1)))
+
+            sig = Tuple{typeof(store_then_load), typeof(da), typeof(db)}
+            @test CUDACore.alias_leaves(sig) == [(2, (), 0), (3, (), 0)]
+
+            key = CUDACore.alias_key(store_then_load, (da, db))
+            @test key != 0
+            @test CUDACore.alias_key(store_then_load, (da, da)) == 0
+            @test CUDACore.alias_key(store_then_load, (da_lo, da_hi)) == key
+            @test CUDACore.alias_key(store_then_load, (da_ov, da_hi)) == 0
+
+            # mixed with CuDeviceArray (disjoint and overlapping same backing memory)
+            @test CUDACore.alias_key(store_then_load, (cudaconvert(a), db)) == key
+            @test CUDACore.alias_key(store_then_load, (cudaconvert(a), da)) == 0
+
+            # non-global address spaces (AS.Shared, AS.Local) are ignored even when mixed with AS.Global
+            sa = AliasStaticArray{Float32,1,(32,),CUDACore.AS.Shared}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Shared}, C_NULL))
+            la = AliasStaticArray{Float32,1,(32,),CUDACore.AS.Local}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Local}, C_NULL))
+            @test isempty(CUDACore.alias_leaves(Tuple{typeof(store_then_load), typeof(sa), typeof(la)}))
+            @test CUDACore.alias_key(store_then_load, (sa, la)) == 0
+            @test CUDACore.alias_key(dummy, (sa, la, da, db)) == key
+            @test CUDACore.alias_key(dummy, (sa, la, da, da)) == 0
+
+            # kernel_argument_alias_classes and LLVM IR dead-store elimination
+            src = CUDACore.GPUCompiler.methodinstance(typeof(store_then_load), Tuple{typeof(da), typeof(db)})
+            cfg = CUDACore.compiler_config(device(); alias_key=key)
+            job = CUDACore.GPUCompiler.CompilerJob(src, cfg)
+            @test CUDACore.GPUCompiler.kernel_argument_alias_classes(job) == [(2, 0, 1), (3, 0, 2)]
+
+            io = IOBuffer()
+            CUDA.code_llvm(io, store_then_load, Tuple{typeof(da), typeof(db)};
+                           kernel=true, raw=true, debuginfo=:none, alias_key=key)
+            ir = String(take!(io))
+            @test occursin("!alias.scope", ir)
+            @test occursin("!noalias", ir)
+            @test !occursin("store float 1.000000e+00", ir)
+
+            # execution and respecialization on GPU (resetting `a` so aliased check discriminates)
+            k_custom = @cuda launch=false store_then_load(da, db)
+            @test k_custom.alias_key == key
+            fill!(a, 0f0)
+            fill!(b, 0f0)
+            k_custom(da, db; threads=32)
+            @test all(==(1f0), Array(a))
+            fill!(a, 0f0)
+            k_custom(da, da; threads=32)
+            @test all(==(2f0), Array(a))
+
+            # nested at non-zero struct offset: alias_leaves, IR, and GPU respecialization
+            wa, wb = AliasOffsetWrapper(0, da), AliasOffsetWrapper(0, db)
+            @test CUDACore.alias_leaves(Tuple{typeof(wrapped_store_then_load), typeof(wa), typeof(wb)}) ==
+                  [(2, (2,), 8), (3, (2,), 8)]
+            @test CUDACore.alias_key(wrapped_store_then_load, (wa, wb)) == key
+            io_w = IOBuffer()
+            CUDA.code_llvm(io_w, wrapped_store_then_load, Tuple{typeof(wa), typeof(wb)};
+                           kernel=true, raw=true, debuginfo=:none, alias_key=key)
+            ir_w = String(take!(io_w))
+            @test occursin("!alias.scope", ir_w)
+            @test occursin("!noalias", ir_w)
+            @test !occursin("store float 1.000000e+00", ir_w)
+            k_wrap = @cuda launch=false wrapped_store_then_load(wa, wb)
+            @test k_wrap.alias_key == key
+            fill!(a, 0f0)
+            fill!(b, 0f0)
+            k_wrap(wa, wb; threads=32)
+            @test all(==(1f0), Array(a))
+            fill!(a, 0f0)
+            k_wrap(wa, wa; threads=32)
+            @test all(==(2f0), Array(a))
+
+            # non-zero internal pointer offset: alias_leaves, IR, and GPU respecialization
+            pa = AliasPtrSecond{Float32,(32,),CUDACore.AS.Global}(
+                1, reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(a)))
+            pb = AliasPtrSecond{Float32,(32,),CUDACore.AS.Global}(
+                2, reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(b)))
+            @test CUDACore.alias_leaves(Tuple{typeof(store_then_load), typeof(pa), typeof(pb)}) ==
+                  [(2, (), 8), (3, (), 8)]
+            @test CUDACore.alias_key(store_then_load, (pa, pb)) == key
+            io_p = IOBuffer()
+            CUDA.code_llvm(io_p, store_then_load, Tuple{typeof(pa), typeof(pb)};
+                           kernel=true, raw=true, debuginfo=:none, alias_key=key)
+            ir_p = String(take!(io_p))
+            @test occursin("!alias.scope", ir_p)
+            @test occursin("!noalias", ir_p)
+            @test !occursin("store float 1.000000e+00", ir_p)
+            k_ptr2 = @cuda launch=false store_then_load(pa, pb)
+            @test k_ptr2.alias_key == key
+            fill!(a, 0f0)
+            fill!(b, 0f0)
+            k_ptr2(pa, pb; threads=32)
+            @test all(==(1f0), Array(a))
+            fill!(a, 0f0)
+            k_ptr2(pa, pa; threads=32)
+            @test all(==(2f0), Array(a))
+
+            # large count (L = 20) custom static arrays
+            arrs20 = ntuple(_ -> CUDA.zeros(Float32, 32), 20)
+            sdas20 = map(x -> AliasStaticArray{Float32,1,(32,),CUDACore.AS.Global}(
+                reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, pointer(x))), arrs20)
+            @test CUDACore.alias_key(dummy, sdas20) == CUDACore.ALL_DISJOINT_KEY
+            alloc_sda(f::F, args) where {F} = (CUDACore.alias_key(f, args); @allocated CUDACore.alias_key(f, args))
+            @test alloc_sda(dummy, sdas20) == 0
+        end
+    end
 end

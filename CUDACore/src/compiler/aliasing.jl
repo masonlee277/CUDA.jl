@@ -21,14 +21,19 @@ through the non-coherent cache (`ld.global.nc`).
 """
 const ARGUMENT_INVARIANT_LOADS = Ref(false)
 
+# byte offset of the global-memory pointer in a leaf device-array type `T`, or `nothing`
+# if `T` is not a leaf. custom device-array types can extend this together with
+# `alias_extent` to participate in argument alias specialization.
+@inline alias_pointer_offset(::Type) = nothing
+@inline alias_pointer_offset(::Type{<:CuDeviceArray{<:Any,<:Any,AS.Global}}) = 0
+
 # the device arrays in the global address space that are reachable through the fields of
 # an argument of type `T`: their field path and the byte offset of their pointer.
 function alias_leaves!(leaves, @nospecialize(T), path, offset)
-    T isa DataType || return leaves
-    if T <: CuDeviceArray
-        if T.parameters[3] == AS.Global
-            push!(leaves, (path, offset + fieldoffset(T, 1)))
-        end
+    T isa DataType && isconcretetype(T) || return leaves
+    ptr_offset = alias_pointer_offset(T)
+    if ptr_offset !== nothing
+        push!(leaves, (path, offset + Int(ptr_offset)))
     elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr)
         for i in 1:fieldcount(T)
             alias_leaves!(leaves, fieldtype(T, i), (path..., i), offset + Int(fieldoffset(T, i)))
@@ -48,7 +53,9 @@ function alias_leaves(@nospecialize(sig))
     return leaves
 end
 
-# the bytes a device array covers, including the selector bytes of isbits-union arrays
+# the bytes `[start, stop)` a device array covers, including the selector bytes of
+# isbits-union arrays. custom device-array types extending `alias_pointer_offset` must
+# also define `alias_extent(a) -> Tuple{UInt,UInt}`.
 @inline function alias_extent(a::CuDeviceArray{T}) where {T}
     start = UInt(a.ptr)
     nbytes = Base.isbitsunion(T) ? a.maxsize + a.len : a.len * aligned_sizeof(T)
@@ -56,6 +63,11 @@ end
 end
 
 const MAX_ALIAS_LEAVES = 16
+const MAX_DISJOINT_LEAVES = 64
+
+# sentinel key indicating that every leaf is in its own disjoint class. cannot collide with
+# any `alias_partition` key because leaf 1 always gets class 0 (low nibble `0x0`).
+const ALL_DISJOINT_KEY = typemax(UInt64)
 
 # partition arrays into classes of overlapping ones, numbered by first appearance and
 # packed in 4 bits per array. returns 0 when all arrays are in a single class.
@@ -82,35 +94,121 @@ const MAX_ALIAS_LEAVES = 16
     return nclasses >= 2 ? key : UInt64(0)
 end
 
+# check whether all `[start, stop)` extents are pairwise disjoint, ignoring empty extents
+@inline function all_disjoint(starts::NTuple{L,UInt}, stops::NTuple{L,UInt}) where {L}
+    @inbounds for i in 1:L-1
+        si, ei = starts[i], stops[i]
+        si < ei || continue
+        overlap = false
+        for j in i+1:L
+            sj, ej = starts[j], stops[j]
+            overlap |= (sj < ej) & (si < ej) & (sj < ei)
+        end
+        overlap && return false
+    end
+    return true
+end
+
+# collect `(starts, stops)` tuples of leaf extents across kernel arguments, or `nothing`
+# once more than `MAX_DISJOINT_LEAVES` leaves are encountered. `alias_pointer_offset` is
+# queried in normal (non-generator) code so downstream extensions work across world ages.
+@inline _cat_tuples(a::NTuple{M,UInt}, b::NTuple{N,UInt}) where {M,N} =
+    M == 0 ? b : N == 0 ? a : ntuple(i -> @inbounds(i <= M ? a[i] : b[i - M]), Val(M + N))
+
+@inline function _cat_extents(a, b)
+    (a === nothing || b === nothing) && return nothing
+    sa, ea = a
+    sb, eb = b
+    length(sa) + length(sb) > MAX_DISJOINT_LEAVES && return nothing
+    return _cat_tuples(sa, sb), _cat_tuples(ea, eb)
+end
+
+function _tree_cat_extents(syms)
+    n = length(syms)
+    n == 0 && return :((), ())
+    n == 1 && return syms[1]
+    mid = n ÷ 2
+    return :(_cat_extents($(_tree_cat_extents(syms[1:mid])),
+                          $(_tree_cat_extents(syms[mid+1:end]))))
+end
+
+@inline function _alias_extents(x::T) where {T}
+    if alias_pointer_offset(T) !== nothing
+        s, e = alias_extent(x)
+        return (s,), (e,)
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        return _field_alias_extents(x)
+    else
+        return (), ()
+    end
+end
+
+@inline @generated function _field_alias_extents(x::T) where {T}
+    n = fieldcount(T)
+    n == 0 && return :((), ())
+    ft1 = fieldtype(T, 1)
+    if n > 1 && ft1 isa DataType && isconcretetype(ft1) && all(i -> fieldtype(T, i) === ft1, 2:n)
+        return quote
+            first_ext = _alias_extents(getfield(x, 1))
+            first_ext === nothing && return nothing
+            k = length(first_ext[1])
+            k == 0 && return (), ()
+            $n * k > MAX_DISJOINT_LEAVES && return nothing
+            _unrolled_field_alias_extents(x)
+        end
+    end
+    return :(_unrolled_field_alias_extents(x))
+end
+
+@inline @generated function _unrolled_field_alias_extents(x::T) where {T}
+    syms = Symbol[]
+    assigns = Expr[]
+    for i in 1:fieldcount(T)
+        ft = fieldtype(T, i)
+        ft isa DataType && isconcretetype(ft) || continue
+        s = gensym(:ext)
+        push!(syms, s)
+        push!(assigns, :($s = _alias_extents(getfield(x, $i))))
+    end
+    isempty(syms) && return :((), ())
+    quote
+        $(assigns...)
+        $(_tree_cat_extents(syms))
+    end
+end
+
 """
     alias_key(f, args::Tuple) -> UInt64
 
-The aliasing pattern of the device arrays in converted kernel arguments: the class of every
-array, packed in 4 bits per array in the order of `alias_leaves`, or 0 for no information.
+The aliasing pattern of the device arrays in converted kernel arguments: for up to
+`MAX_ALIAS_LEAVES` arrays, the class of each array packed in 4 bits in the order of
+`alias_leaves`; for up to `MAX_DISJOINT_LEAVES` pairwise-disjoint arrays,
+`ALL_DISJOINT_KEY`; or 0 for no information.
 """
-@generated function alias_key(f, args::Tuple)
-    sig = Tuple{f, args.parameters...}
-    leaves = alias_leaves(sig)
-    L = length(leaves)
-    2 <= L <= MAX_ALIAS_LEAVES || return :(UInt64(0))
-    extents = map(leaves) do (i, path, _)
-        ex = i == 1 ? :f : :(args[$(i - 1)])
-        for field in path
-            ex = :(getfield($ex, $field))
-        end
-        :(alias_extent($ex))
-    end
-    quote
-        ARGUMENT_ALIASING[] || return UInt64(0)
-        extents = ($(extents...),)
-        alias_partition(map(first, extents), map(last, extents))
+function alias_key(f::F, args::Tuple) where {F}
+    ARGUMENT_ALIASING[] || return UInt64(0)
+    ext = _cat_extents(_alias_extents(f), _field_alias_extents(args))
+    ext === nothing && return UInt64(0)
+    starts, stops = ext
+    L = length(starts)
+    if 2 <= L <= MAX_ALIAS_LEAVES
+        return alias_partition(starts, stops)
+    elseif MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES
+        return all_disjoint(starts, stops) ? ALL_DISJOINT_KEY : UInt64(0)
+    else
+        return UInt64(0)
     end
 end
 
 function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::AnyCUDAJob))
     key = job.config.params.alias_key
     key == 0 && return nothing
-    leaves = alias_leaves(job.source.specTypes)
+    # `compile` runs in `_initialization_world`, so invoke `alias_leaves` in `job.world`
+    # to see `alias_pointer_offset` methods defined by downstream packages.
+    leaves = Base.invoke_in_world(job.world, alias_leaves, job.source.specTypes)
+    if key == ALL_DISJOINT_KEY
+        return [(arg, offset, j) for (j, (arg, _, offset)) in enumerate(leaves)]
+    end
     return [(arg, offset, Int((key >> (4 * (j - 1))) & 0xf) + 1)
             for (j, (arg, _, offset)) in enumerate(leaves)]
 end
