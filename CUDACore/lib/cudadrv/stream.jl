@@ -373,3 +373,86 @@ function priority(s::CuStream)
     cuStreamGetPriority(s, priority_ref)
     return priority_ref[]
 end
+
+
+## L2 access policy
+
+@enum_without_prefix visibility=:public CUaccessProperty CU_
+@public max_access_policy_window_size, with_l2_access_policy
+
+"""
+    max_access_policy_window_size(dev::CuDevice=device()) -> Int
+
+Return the maximum byte length of an L2 access policy window
+(`CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE`) on `dev`, or `0` on devices with
+compute capability below `v"8.0"`.
+"""
+function max_access_policy_window_size(dev::CuDevice=device())
+    capability(dev) < v"8.0" && return 0
+    return Int(attribute(dev, DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE))
+end
+
+@inline function set_stream_access_policy_window!(s::CuStream, window::CUaccessPolicyWindow)
+    attr = Ref{CUstreamAttrValue}(CUstreamAttrValue(ntuple(_ -> 0x00, Val(64))))
+    GC.@preserve attr begin
+        ptr_attr = Base.unsafe_convert(Ptr{CUstreamAttrValue}, attr)
+        ptr_attr.accessPolicyWindow = window
+        cuStreamSetAttribute(s, CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, attr)
+    end
+    return nothing
+end
+
+"""
+    with_l2_access_policy(f, ptr, nbytes;
+                          hit_ratio=1.0f0,
+                          hit_prop=ACCESS_PROPERTY_PERSISTING,
+                          miss_prop=ACCESS_PROPERTY_NORMAL,
+                          stream=stream())
+
+Execute `f()` with a stream L2 access policy window (`CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW`)
+covering `[ptr, ptr + min(nbytes, max_access_policy_window_size()))`, and reset the window
+(`num_bytes = 0`) in a `finally` block. Nested calls do not restore an outer policy window;
+exiting the inner call resets the stream's window to `num_bytes = 0`.
+
+On devices with compute capability below `v"8.0"`, or when `nbytes == 0`, executes `f()`
+directly without calling the driver.
+"""
+function with_l2_access_policy(f::F, ptr::Union{CuPtr,Ptr}, nbytes::Integer;
+                               hit_ratio::Real=1.0f0,
+                               hit_prop::CUaccessProperty=ACCESS_PROPERTY_PERSISTING,
+                               miss_prop::CUaccessProperty=ACCESS_PROPERTY_NORMAL,
+                               stream::CuStream=CUDACore.stream()) where {F}
+    nbytes < 0 && throw(ArgumentError("nbytes must be non-negative, got $nbytes"))
+    ratio = Float32(hit_ratio)
+    (0.0f0 <= ratio <= 1.0f0) || throw(ArgumentError("hit_ratio must be in [0, 1], got $hit_ratio"))
+    miss_prop == ACCESS_PROPERTY_PERSISTING &&
+        throw(ArgumentError("miss_prop cannot be ACCESS_PROPERTY_PERSISTING"))
+
+    nbytes == 0 && return f()
+    dev = device()
+    capability(dev) < v"8.0" && return f()
+    max_window = max_access_policy_window_size(dev)
+    max_window == 0 && return f()
+
+    window = CUaccessPolicyWindow(
+        Ptr{Cvoid}(UInt(ptr)),
+        Csize_t(min(nbytes, max_window)),
+        Cfloat(ratio),
+        hit_prop,
+        miss_prop,
+    )
+    reset_window = CUaccessPolicyWindow(
+        C_NULL,
+        Csize_t(0),
+        Cfloat(0.0f0),
+        ACCESS_PROPERTY_NORMAL,
+        ACCESS_PROPERTY_NORMAL,
+    )
+
+    set_stream_access_policy_window!(stream, window)
+    try
+        return f()
+    finally
+        set_stream_access_policy_window!(stream, reset_window)
+    end
+end

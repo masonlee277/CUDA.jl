@@ -1958,6 +1958,79 @@ end
 
 ############################################################################################
 
+@testset "L2 access policy" begin
+
+dev = device()
+a = CUDA.zeros(Float32, 64)
+
+@test_throws ArgumentError CUDA.set_persisting_l2_cache_size!(-1)
+@test_throws ArgumentError CUDA.with_l2_access_policy(() -> nothing, pointer(a), -1)
+@test_throws ArgumentError CUDA.with_l2_access_policy(() -> nothing, a; hit_ratio=-0.1f0)
+@test_throws ArgumentError CUDA.with_l2_access_policy(() -> nothing, a; hit_ratio=1.1f0)
+@test_throws ArgumentError CUDA.with_l2_access_policy(() -> nothing, a; miss_prop=CUDA.ACCESS_PROPERTY_PERSISTING)
+
+ret42() = 42
+@test CUDA.with_l2_access_policy(ret42, a) == 42
+@test CUDA.with_l2_access_policy(ret42, pointer(a), 0) == 42
+@test CUDA.with_l2_access_policy(ret42, pointer(a), typemax(UInt64)) == 42
+@test_throws ErrorException CUDA.with_l2_access_policy(a) do
+    error("propagate")
+end
+
+if capability(dev) < v"8.0"
+    @test CUDA.persisting_l2_cache_size(dev) == 0
+    @test CUDA.persisting_l2_cache_size() == 0
+    @test CUDA.set_persisting_l2_cache_size!(1024) == 0
+    @test CUDA.set_persisting_l2_cache_size!(typemax(UInt64)) == 0
+    @test CUDA.reset_persisting_l2_cache!() === nothing
+    @test CUDA.max_access_policy_window_size(dev) == 0
+
+    alloc_arr(x) = @allocated CUDA.with_l2_access_policy(ret42, x)
+    alloc_ptr(p, n) = @allocated CUDA.with_l2_access_policy(ret42, p, n)
+    alloc_arr(a)
+    alloc_ptr(pointer(a), sizeof(a))
+    @test alloc_arr(a) == 0
+    @test alloc_ptr(pointer(a), sizeof(a)) == 0
+else
+    max_persisting = CUDA.persisting_l2_cache_size(dev)
+    @test max_persisting >= 0
+    @test CUDA.max_access_policy_window_size(dev) >= 0
+
+    original = CUDA.persisting_l2_cache_size()
+    try
+        if max_persisting > 0
+            target = min(sizeof(a), max_persisting)
+            @test CUDA.set_persisting_l2_cache_size!(target) == target
+            @test CUDA.persisting_l2_cache_size() == target
+            @test CUDA.reset_persisting_l2_cache!() === nothing
+        end
+
+        function stream_window_bytes(s)
+            attr = Ref{CUDACore.CUstreamAttrValue}()
+            CUDACore.cuStreamGetAttribute(s, CUDACore.CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, attr)
+            return Int(attr[].accessPolicyWindow.num_bytes)
+        end
+
+        s = stream()
+        inside_bytes = CUDA.with_l2_access_policy(a; stream=s) do
+            stream_window_bytes(s)
+        end
+        @test inside_bytes == min(sizeof(a), CUDA.max_access_policy_window_size(dev))
+        @test stream_window_bytes(s) == 0
+
+        @test_throws ErrorException CUDA.with_l2_access_policy(a; stream=s) do
+            error("reset-on-throw")
+        end
+        @test stream_window_bytes(s) == 0
+    finally
+        CUDA.set_persisting_l2_cache_size!(original)
+    end
+end
+
+end
+
+############################################################################################
+
 @testset "version" begin
 
 @test isa(CUDA.driver_version(), VersionNumber)

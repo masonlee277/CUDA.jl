@@ -1216,3 +1216,13 @@ function Base.resize!(A::CuVector{T}, n::Integer) where T
   A.dims = (n,)
   return A
 end
+
+function with_l2_access_policy(f::F, A::DenseCuArray;
+                               hit_ratio::Real=1.0f0,
+                               hit_prop::CUaccessProperty=ACCESS_PROPERTY_PERSISTING,
+                               miss_prop::CUaccessProperty=ACCESS_PROPERTY_NORMAL,
+                               stream::CuStream=CUDACore.stream()) where {F}
+  GC.@preserve A begin
+    return with_l2_access_policy(f, pointer(A), sizeof(A); hit_ratio, hit_prop, miss_prop, stream)
+  end
+end
