@@ -202,4 +202,126 @@ end
     @test Array(x) == Array(y)
 end
 
+@testset "L2 eviction hints" begin
+    function evict_scalar_kernel!(out_last, out_cached, out_first, inp)
+        i = threadIdx().x
+        if i <= length(inp)
+            T = eltype(inp)
+            align = Val(sizeof(T))
+            p_in = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(inp))
+            p_o1 = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(out_last))
+            p_o2 = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(out_cached))
+            p_o3 = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(out_first))
+            v1 = CUDA.unsafe_load_evict_last(p_in, i, align)
+            v2 = CUDA.unsafe_cached_load_evict_last(p_in, i, align)
+            v3 = CUDA.unsafe_load_evict_first(p_in, i, align)
+            CUDA.unsafe_store_evict_first!(p_o1, v1, i, align)
+            CUDA.unsafe_store_evict_first!(p_o2, v2, i, align)
+            CUDA.unsafe_store_evict_first!(p_o3, v3, i, align)
+        end
+        return nothing
+    end
+
+    function evict_unaligned_kernel!(out_last, out_cached, out_first, inp_bytes)
+        if threadIdx().x == 1
+            p_in = reinterpret(Core.LLVMPtr{Float32,AS.Global}, pointer(inp_bytes) + 1)
+            p_o1 = reinterpret(Core.LLVMPtr{Float32,AS.Global}, pointer(out_last) + 1)
+            p_o2 = reinterpret(Core.LLVMPtr{Float32,AS.Global}, pointer(out_cached) + 1)
+            p_o3 = reinterpret(Core.LLVMPtr{Float32,AS.Global}, pointer(out_first) + 1)
+            v1 = CUDA.unsafe_load_evict_last(p_in, 1)
+            v2 = CUDA.unsafe_cached_load_evict_last(p_in, 1)
+            v3 = CUDA.unsafe_load_evict_first(p_in, 1)
+            CUDA.unsafe_store_evict_first!(p_o1, v1, 1)
+            CUDA.unsafe_store_evict_first!(p_o2, v2, 1)
+            CUDA.unsafe_store_evict_first!(p_o3, v3, 1)
+        end
+        return nothing
+    end
+
+    function evict_vec16_kernel!(out_last, out_cached, out_first, inp)
+        i = threadIdx().x
+        if i <= length(inp)
+            T = eltype(inp)
+            p_in = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(inp))
+            p_o1 = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(out_last))
+            p_o2 = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(out_cached))
+            p_o3 = reinterpret(Core.LLVMPtr{T,AS.Global}, pointer(out_first))
+            v1 = CUDA.unsafe_load_evict_last(p_in, i, Val(16))
+            v2 = CUDA.unsafe_cached_load_evict_last(p_in, i, Val(16))
+            v3 = CUDA.unsafe_load_evict_first(p_in, i, Val(16))
+            CUDA.unsafe_store_evict_first!(p_o1, v1, i, Val(16))
+            CUDA.unsafe_store_evict_first!(p_o2, v2, i, Val(16))
+            CUDA.unsafe_store_evict_first!(p_o3, v3, i, Val(16))
+        end
+        return nothing
+    end
+
+    @testset "runtime fallback & execution" begin
+        for T in (Int8, Float32, Float64, Int32, Int64, UInt32, UInt64)
+            inp = CuArray(T.(1:32))
+            o1, o2, o3 = CUDA.zeros(T, 32), CUDA.zeros(T, 32), CUDA.zeros(T, 32)
+            @cuda threads=32 evict_scalar_kernel!(o1, o2, o3, inp)
+            @test Array(o1) == Array(inp)
+            @test Array(o2) == Array(inp)
+            @test Array(o3) == Array(inp)
+        end
+
+        for T in (NTuple{4,Float32}, NTuple{2,Float64}, NTuple{4,VecElement{Float32}})
+            inp = CuArray(collect(reinterpret(T, Float32.(1:64))))
+            o1 = CuArray{T}(undef, length(inp))
+            o2 = CuArray{T}(undef, length(inp))
+            o3 = CuArray{T}(undef, length(inp))
+            @cuda threads=length(inp) evict_vec16_kernel!(o1, o2, o3, inp)
+            @test Array(o1) == Array(inp)
+            @test Array(o2) == Array(inp)
+            @test Array(o3) == Array(inp)
+        end
+
+        # Unaligned pointers with default align=Val(1) must fall back safely without misaligned access
+        raw_in = UInt8[0x00; reinterpret(UInt8, [Float32(3.25)]); 0x00; 0x00; 0x00]
+        inp_bytes = CuArray(raw_in)
+        o1, o2, o3 = CUDA.zeros(UInt8, length(raw_in)), CUDA.zeros(UInt8, length(raw_in)), CUDA.zeros(UInt8, length(raw_in))
+        @cuda threads=1 evict_unaligned_kernel!(o1, o2, o3, inp_bytes)
+        @test Array(o1)[2:5] == raw_in[2:5]
+        @test Array(o2)[2:5] == raw_in[2:5]
+        @test Array(o3)[2:5] == raw_in[2:5]
+    end
+
+    @testset "offline PTX & ptxas codegen" begin
+        ptxas = CUDACore.CUDA_Compiler.ptxas_path
+        ptx_unaligned_90 = sprint(io -> CUDA.code_ptx(io, evict_unaligned_kernel!,
+                                                      NTuple{4,CuDeviceVector{UInt8,AS.Global}};
+                                                      arch=v"9.0", kernel=true, raw=true, dump_module=true))
+        @test !occursin("L2::cache_hint", ptx_unaligned_90)
+        for (arch_ver, ptxas_arch) in ((v"7.5", "sm_75"), (v"8.0", "sm_80"), (v"9.0", "sm_90"))
+            for (fn, T, suffix) in ((evict_scalar_kernel!, Float32, "b32"),
+                                    (evict_scalar_kernel!, Float64, "b64"),
+                                    (evict_vec16_kernel!, NTuple{4,Float32}, "v4.b32"))
+                tt = NTuple{4,CuDeviceVector{T,AS.Global}}
+                ptx = sprint(io -> CUDA.code_ptx(io, fn, tt; arch=arch_ver, kernel=true, raw=true, dump_module=true))
+                if arch_ver < v"8.0"
+                    @test !occursin("createpolicy", ptx)
+                    @test !occursin("L2::cache_hint", ptx)
+                else
+                    @test length(collect(eachmatch(r"createpolicy\.fractional\.L2::evict_last\.b64", ptx))) == 1
+                    @test length(collect(eachmatch(r"createpolicy\.fractional\.L2::evict_first\.b64", ptx))) == 1
+                    @test length(collect(eachmatch(Regex("ld\\.global\\.L2::cache_hint\\." * replace(suffix, "." => "\\.")), ptx))) == 2
+                    @test length(collect(eachmatch(Regex("ld\\.global\\.nc\\.L2::cache_hint\\." * replace(suffix, "." => "\\.")), ptx))) == 1
+                    @test length(collect(eachmatch(Regex("st\\.global\\.L2::cache_hint\\." * replace(suffix, "." => "\\.")), ptx))) == 3
+                end
+
+                mktempdir() do dir
+                    ptx_file = joinpath(dir, "kernel.ptx")
+                    cubin_file = joinpath(dir, "kernel.cubin")
+                    write(ptx_file, ptx)
+                    buf = IOBuffer()
+                    run(pipeline(`$ptxas -arch=$ptxas_arch --verbose $ptx_file -o $cubin_file`; stdout=buf, stderr=buf))
+                    ptxas_log = String(take!(buf))
+                    @test occursin("0 bytes spill stores, 0 bytes spill loads", ptxas_log)
+                end
+            end
+        end
+    end
+end
+
 end
