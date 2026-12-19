@@ -427,6 +427,62 @@ end
 limit!(lim::CUlimit, val) = cuCtxSetLimit(lim, val)
 
 
+## persisting L2 cache
+
+@public persisting_l2_cache_size, set_persisting_l2_cache_size!, reset_persisting_l2_cache!
+
+"""
+    persisting_l2_cache_size(dev::CuDevice) -> Int
+    persisting_l2_cache_size() -> Int
+
+Query persisting L2 cache capacity or the active context's persisting L2 set-aside size
+in bytes.
+
+With `dev::CuDevice`, returns the device's maximum persisting L2 cache size
+(`CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`). With no arguments, returns the
+active context's configured persisting L2 set-aside size (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`).
+Returns `0` on devices with compute capability below `v"8.0"`.
+"""
+function persisting_l2_cache_size(dev::CuDevice)
+    capability(dev) < v"8.0" && return 0
+    return Int(attribute(dev, DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE))
+end
+
+function persisting_l2_cache_size()
+    capability(device()) < v"8.0" && return 0
+    return limit(LIMIT_PERSISTING_L2_CACHE_SIZE)
+end
+
+"""
+    set_persisting_l2_cache_size!(nbytes::Integer) -> Int
+
+Set the active context's persisting L2 cache set-aside size (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`),
+clamped to `0:persisting_l2_cache_size(device())`, and return the configured size in bytes.
+Returns `0` without calling the driver on devices with compute capability below `v"8.0"`.
+"""
+function set_persisting_l2_cache_size!(nbytes::Integer)
+    nbytes < 0 && throw(ArgumentError("nbytes must be non-negative, got $nbytes"))
+    dev = device()
+    max_persisting = persisting_l2_cache_size(dev)
+    max_persisting == 0 && return 0
+    clamped = Int(min(nbytes, max_persisting))
+    limit!(LIMIT_PERSISTING_L2_CACHE_SIZE, Csize_t(clamped))
+    return clamped
+end
+
+"""
+    reset_persisting_l2_cache!()
+
+Reset all persisting L2 cache lines in the active context back to normal eviction priority
+(`cuCtxResetPersistingL2Cache`). No-op on devices with compute capability below `v"8.0"`.
+"""
+function reset_persisting_l2_cache!()
+    capability(device()) < v"8.0" && return nothing
+    cuCtxResetPersistingL2Cache()
+    return nothing
+end
+
+
 ## p2p
 
 export enable_peer_access, disable_peer_access
