@@ -34,13 +34,15 @@ function EnzymeCore.compiler_job_from_backend(backend::CUDABackend, @nospecializ
         CUDACore.compiler_config(CUDACore.device();
                                  fastmath=backend.fastmath,
                                  rdc=backend.rdc,
-                                 maxregs=backend.maxregs)
+                                 maxregs=backend.maxregs,
+                                 clustersize=backend.clustersize)
     else
         CUDACore.compiler_config(CUDACore.device();
                                  fastmath=backend.fastmath,
                                  rdc=backend.rdc,
                                  maxregs=backend.maxregs,
-                                 codegen=backend.codegen)
+                                 codegen=backend.codegen,
+                                 clustersize=backend.clustersize)
     end
     return GPUCompiler.CompilerJob(mi, config)
 end

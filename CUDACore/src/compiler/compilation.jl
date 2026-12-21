@@ -32,6 +32,23 @@ const AliasKey = Union{UInt64,AliasPartition}
 @inline normalize_alias_key(key::AliasKey) = key
 @inline normalize_alias_key(key::Integer) = UInt64(key)
 
+# Normalize `clustersize` to `nothing` (no cluster / trivial 1x1x1) or a positive 3-tuple of Ints.
+function normalize_clustersize(clustersize)
+    clustersize === nothing && return nothing
+    if clustersize isa Bool || (clustersize isa Tuple && any(x -> x isa Bool, clustersize))
+        throw(ArgumentError("`clustersize` must be `nothing`, a positive integer, or a 1-to-3 tuple of positive integers, got $(repr(clustersize))"))
+    end
+    dim = try
+        CuDim3(clustersize)
+    catch
+        throw(ArgumentError("`clustersize` must be `nothing`, a positive integer, or a 1-to-3 tuple of positive integers, got $(repr(clustersize))"))
+    end
+    (dim.x > 0 && dim.y > 0 && dim.z > 0) ||
+        throw(ArgumentError("`clustersize` dimensions must be positive, got $(repr(clustersize))"))
+    (dim.x == 1 && dim.y == 1 && dim.z == 1) && return nothing
+    return (Int(dim.x), Int(dim.y), Int(dim.z))
+end
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
@@ -352,6 +369,7 @@ end
                                          alias_invariant::Bool=false,
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
+                                         clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
                                          prec_div::Union{Nothing,Int}=DEFAULT_PREC_DIV[],
@@ -433,9 +451,10 @@ end
     resolved_ftz = ftz === nothing ? resolved_fastmath : ftz
     resolved_prec_div = prec_div === nothing ? (resolved_fastmath ? 0 : 2) : prec_div
     resolved_prec_sqrt = prec_sqrt === nothing ? !resolved_fastmath : prec_sqrt
+    norm_clustersize = normalize_clustersize(clustersize)
 
-    # create GPUCompiler objects (conditionally pass decoupled FP32 / middle-end fields
-    # when supported by the loaded GPUCompiler's PTXCompilerTarget)
+    # create GPUCompiler objects (conditionally pass decoupled FP32 / middle-end /
+    # sm_90+ `.reqnctapercluster` fields when supported by the loaded GPUCompiler's PTXCompilerTarget)
     target_kw = (; cap=base_version(llvm_sm), ptx=llvm_ptx,
                    feature_set=llvm_sm.feature_set, backend=codegen,
                    fastmath=resolved_fastmath,
@@ -448,6 +467,9 @@ end
     hasfield(PTXCompilerTarget, :inline_helpers)  && (target_kw = merge(target_kw, (; inline_helpers)))
     hasfield(PTXCompilerTarget, :target_aware_tm) && (target_kw = merge(target_kw, (; target_aware_tm)))
     hasfield(PTXCompilerTarget, :llvmgpu_mid_o3)  && (target_kw = merge(target_kw, (; llvmgpu_mid_o3)))
+    if norm_clustersize !== nothing && sm >= v"9.0" && hasfield(PTXCompilerTarget, :clustersize)
+        target_kw = merge(target_kw, (; clustersize=norm_clustersize))
+    end
     target = PTXCompilerTarget(; target_kw..., kwargs...)
     ptxas_flags = ptxas_flags_tuple(ptxas_flags)
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,

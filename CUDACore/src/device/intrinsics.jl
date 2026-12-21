@@ -13,6 +13,8 @@ include("intrinsics/assertion.jl")
 include("intrinsics/atomics.jl")
 include("intrinsics/misc.jl")
 include("intrinsics/wmma.jl")
+include("intrinsics/tma.jl")
+include("intrinsics/blackwell.jl")
 
 # functionality from libdevice
 #

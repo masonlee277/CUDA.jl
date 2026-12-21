@@ -272,7 +272,7 @@ end
 # done when expanding the macro, as the names of splatted keyword arguments aren't known.
 @inline function route_kwargs(kwargs::NamedTuple, ::Val{launch}) where {launch}
     options, launch_kwargs, compiler_kwargs =
-        partition_kwargs(kwargs, MACRO_KWARGS, LAUNCH_KWARGS)
+        partition_kwargs(kwargs, MACRO_KWARGS, launch ? LAUNCH_KWARGS : LAUNCH_ONLY_KWARGS)
     isempty(options) ||
         throw(ArgumentError("@cuda keyword argument '$(first(keys(options)))' cannot be splatted"))
     if !launch && !isempty(launch_kwargs)
@@ -300,6 +300,20 @@ should hook this function rather than the conversion or launch steps below it.
                     args::Vararg{Any,N}) where {F,N} =
     kernel_pipeline_tuple(backend, f, launch, args; kwargs...)
 
+@inline function _compile_clustersize(launch_kwargs::NamedTuple)
+    if haskey(launch_kwargs, :clustersize)
+        cs = launch_kwargs.clustersize
+        if !(cs isa Bool) && cs !== nothing
+            dim = CuDim3(cs)
+            if dim.x > 0 && dim.y > 0 && dim.z > 0 &&
+               (dim.x != 1 || dim.y != 1 || dim.z != 1)
+                return (Int(dim.x), Int(dim.y), Int(dim.z))
+            end
+        end
+    end
+    return nothing
+end
+
 @inline function kernel_pipeline_tuple(backend, f::F, ::Val{launch}, args::Tuple;
                                        launch_kwargs::NamedTuple=(;),
                                        compiler_kwargs...) where {F,launch}
@@ -307,7 +321,12 @@ should hook this function rather than the conversion or launch steps below it.
         # (the call doesn't outlive the launch, see `convert_and_launch`)
         tls, managed = take_managed_buffer!()
         call = kernel_call(backend, f, args, managed)
-        kernel = kernel_compile(call; compiler_kwargs...)
+        compile_clustersize = _compile_clustersize(launch_kwargs)
+        kernel = if compile_clustersize === nothing
+            kernel_compile(call; compiler_kwargs...)
+        else
+            kernel_compile(call; clustersize=compile_clustersize, compiler_kwargs...)
+        end
         kernel_launch(kernel, call; launch_kwargs...)
         recycle_managed_buffer!(tls, managed)
         return kernel
@@ -333,6 +352,7 @@ const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level,
                          :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
 const LAUNCH_KWARGS = (:cooperative, :dependent, :blocks, :threads, :clustersize, :shmem,
                        :stream)
+const LAUNCH_ONLY_KWARGS = (:cooperative, :dependent, :blocks, :threads, :shmem, :stream)
 
 
 """
@@ -1108,6 +1128,8 @@ The following keyword arguments are supported:
   multiprocessor
 - `maxregs`: the maximum number of registers to be allocated to a single thread (only
   supported on LLVM 4.0+)
+- `clustersize`: compile-time thread block cluster dimensions (`Int` or 1-to-3 tuple,
+  e.g. `(1, 4, 1)`) for emitting `.reqnctapercluster` / `nvvm.cluster_dim` on `sm_90+`
 - `name`: override the name that the kernel will have in the generated code
 - `always_inline`: inline all function calls in the kernel
 - `debug_level`: the debug level to compile the kernel at, defaulting to the session's
@@ -1155,6 +1177,11 @@ function cufunction_as(f::F, @nospecialize(compiled_tt::Type), tt::TT; kwargs...
     end
     if haskey(kw, :alias_streaming_mask) && !(kw.alias_streaming_mask isa UInt64)
         kw = merge(kw, (; alias_streaming_mask=UInt64(kw.alias_streaming_mask)))
+    end
+    if haskey(kw, :clustersize)
+        cs = normalize_clustersize(kw.clustersize)
+        kw = cs === nothing ? Base.structdiff(kw, NamedTuple{(:clustersize,)}) :
+                              merge(kw, (; clustersize=cs))
     end
     linked = GPUCompiler.cached_lookup(KernelLinker(F, compiled_tt, kw), LinkedKernel, F, compiled_tt,
                                        (context(), kw))

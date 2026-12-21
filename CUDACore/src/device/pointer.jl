@@ -11,8 +11,19 @@ const Global        = 1
 const Shared        = 3
 const Constant      = 4
 const Local         = 5
+const Tensor        = 6
 const SharedCluster = 7
 
+end
+
+export shared_u32_ptr
+
+@device_function @llvmgenerated builder function shared_u32_ptr(
+    ptr::LLVMPtr{T, AS.Shared}
+)::UInt32 where {T}
+    # In NVPTX, addrspace(3) pointers are 32-bit CTA shared offsets (trunc of ptrtoint).
+    p64 = ptrtoint!(builder, ptr, LLVM.Int64Type())
+    trunc!(builder, p64, LLVM.Int32Type())
 end
 
 

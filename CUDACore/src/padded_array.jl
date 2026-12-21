@@ -157,9 +157,13 @@ function PaddedCuArray(::UndefInitializer, ::Type{T}, dims::NTuple{3, Int}, offs
     return PaddedCuArray{T, dims, offsets, SxPad, align_elems, typeof(storage)}(storage)
 end
 
+Base.parent(a::PaddedCuArray) = a.storage
 Base.size(::PaddedCuArray{T, S}) where {T, S} = S
 Base.axes(::PaddedCuArray{T, S, O}) where {T, S, O} =
     ((O[1]+1):(O[1]+S[1]), (O[2]+1):(O[2]+S[2]), (O[3]+1):(O[3]+S[3]))
+Base.pointer(a::PaddedCuArray{T, S, O, SxPad, AlignElems}) where {T, S, O, SxPad, AlignElems} =
+    pointer(a.storage) + mod(O[1], AlignElems) * aligned_sizeof(T)
+managed_memory(a::PaddedCuArray) = managed_memory(a.storage)
 
 function Base.Array(a::PaddedCuArray{T, S, O, SxPad, AlignElems}) where {T, S, O, SxPad, AlignElems}
     Sx, Sy, Sz = S
