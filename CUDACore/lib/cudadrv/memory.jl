@@ -93,6 +93,229 @@ function free(mem::DeviceMemory; stream::Union{Nothing,CuStream}=nothing)
 end
 
 
+## virtual memory management (VMM) with hardware lossless compression
+
+@public VMMDeviceMemory, CompressibleDeviceMemory, alloc_vmm,
+        supports_generic_compression, vmm_allocation_granularity, is_compressed
+
+"""
+    VMMDeviceMemory
+
+Device memory allocated via CUDA Virtual Memory Management (`cuMemCreate`,
+`cuMemAddressReserve`, `cuMemMap`, `cuMemSetAccess`), optionally backed by hardware
+lossless Compute Data Compression (`CU_MEM_ALLOCATION_COMP_GENERIC`, `sm_80+`).
+"""
+mutable struct VMMDeviceMemory <: AbstractMemory
+    dev::CuDevice
+    ctx::CuContext
+    ptr::CuPtr{Cvoid}
+    handle::CUmemGenericAllocationHandle
+    bytesize::Int
+    mapped_size::Int
+    granularity::Int
+    requested_compression::Bool
+    compressed::Bool
+end
+
+const CompressibleDeviceMemory = VMMDeviceMemory
+
+VMMDeviceMemory() =
+    VMMDeviceMemory(device(), context(), CU_NULL, CUmemGenericAllocationHandle(0),
+                    0, 0, 0, false, false)
+
+Base.pointer(mem::VMMDeviceMemory) = mem.ptr
+Base.sizeof(mem::VMMDeviceMemory) = mem.bytesize
+is_compressed(mem::VMMDeviceMemory) = mem.compressed
+
+function Base.show(io::IO, mem::VMMDeviceMemory)
+    comp = mem.compressed ? "compressed" : "uncompressed"
+    @printf(io, "VMMDeviceMemory(%s [%s mapped, %s] at %p)",
+            Base.format_bytes(sizeof(mem)), Base.format_bytes(mem.mapped_size),
+            comp, Int(pointer(mem)))
+end
+
+Base.convert(::Type{CuPtr{T}}, mem::VMMDeviceMemory) where {T} =
+    convert(CuPtr{T}, pointer(mem))
+
+"""
+    supports_generic_compression(dev::CuDevice=device()) -> Bool
+
+Return whether `dev` supports hardware lossless Compute Data Compression
+(`CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED`, available on `sm_80+`).
+"""
+function supports_generic_compression(dev::CuDevice=device())
+    attribute(dev, DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED) == 1
+end
+
+function _vmm_alloc_prop(dev::CuDevice; compress::Bool=false)
+    prop = Ref(CUmemAllocationProp(ntuple(_ -> UInt8(0), Val(32))))
+    loc = Ref(CUmemLocation(ntuple(_ -> UInt8(0), Val(8))))
+    GC.@preserve prop loc begin
+        loc_ptr = Base.unsafe_convert(Ptr{CUmemLocation}, loc)
+        loc_ptr.type = CU_MEM_LOCATION_TYPE_DEVICE
+        loc_ptr.id = Cint(deviceid(dev))
+
+        prop_ptr = Base.unsafe_convert(Ptr{CUmemAllocationProp}, prop)
+        prop_ptr.type = CU_MEM_ALLOCATION_TYPE_PINNED
+        prop_ptr.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE
+        prop_ptr.location = loc[]
+        comp_flag = compress ? Cuchar(CU_MEM_ALLOCATION_COMP_GENERIC) :
+                               Cuchar(CU_MEM_ALLOCATION_COMP_NONE)
+        flags_ptr = prop_ptr.allocFlags
+        flags_ptr.compressionType = comp_flag
+    end
+    return prop[]
+end
+
+function _vmm_set_access(va_ptr::CUdeviceptr, mapped_size::Int, dev::CuDevice)
+    loc = Ref(CUmemLocation(ntuple(_ -> UInt8(0), Val(8))))
+    GC.@preserve loc begin
+        loc_ptr = Base.unsafe_convert(Ptr{CUmemLocation}, loc)
+        loc_ptr.type = CU_MEM_LOCATION_TYPE_DEVICE
+        loc_ptr.id = Cint(deviceid(dev))
+        access_desc = Ref(CUmemAccessDesc(loc[], CU_MEM_ACCESS_FLAGS_PROT_READWRITE))
+        cuMemSetAccess(va_ptr, Csize_t(mapped_size), access_desc, Csize_t(1))
+    end
+    return
+end
+
+function _vmm_set_access(mem::VMMDeviceMemory, dev::CuDevice)
+    va = reinterpret(CUdeviceptr, mem.ptr)
+    (va == 0 || mem.mapped_size <= 0) && return
+    _vmm_set_access(va, mem.mapped_size, dev)
+    return
+end
+
+"""
+    vmm_allocation_granularity(dev::CuDevice=device(); compress::Bool=false,
+                               option::CUmemAllocationGranularity_flags=CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) -> Int
+
+Query the CUDA VMM physical allocation granularity (typically `2 MiB`) for `dev`.
+"""
+function vmm_allocation_granularity(dev::CuDevice=device(); compress::Bool=false,
+                                    option::CUmemAllocationGranularity_flags=CU_MEM_ALLOC_GRANULARITY_RECOMMENDED)
+    prop = Ref(_vmm_alloc_prop(dev; compress))
+    gran = Ref{Csize_t}(0)
+    res = unchecked_cuMemGetAllocationGranularity(gran, prop, option)
+    if res != SUCCESS && compress
+        prop_none = Ref(_vmm_alloc_prop(dev; compress=false))
+        cuMemGetAllocationGranularity(gran, prop_none, option)
+    elseif res != SUCCESS
+        throw_api_error(res)
+    end
+    return Int(gran[])
+end
+
+"""
+    alloc_vmm(bytesize::Integer; dev::CuDevice=device(), compress::Bool=true, fallback::Bool=true) -> VMMDeviceMemory
+
+Allocate `bytesize` bytes of device memory using CUDA VMM (`cuMemCreate`,
+`cuMemAddressReserve`, `cuMemMap`, `cuMemSetAccess`), requesting hardware lossless
+Compute Data Compression (`CU_MEM_ALLOCATION_COMP_GENERIC`) when `compress=true` and
+supported by the device. Verifies actual granted compression via
+`cuMemGetAllocationPropertiesFromHandle`. If `compress=true` is unsupported or compbit
+resources are exhausted and `fallback=true`, cleanly falls back to
+`CU_MEM_ALLOCATION_COMP_NONE`.
+"""
+function alloc_vmm(bytesize::Integer; dev::CuDevice=device(),
+                   compress::Bool=true, fallback::Bool=true)
+    bytesize == 0 && return VMMDeviceMemory()
+    bytesize > 0 || throw(ArgumentError("bytesize must be non-negative, got $bytesize"))
+
+    ctx = context()
+    want_compress = compress && supports_generic_compression(dev)
+    if compress && !want_compress && !fallback
+        throw(ArgumentError("Device $(name(dev)) does not support CU_MEM_ALLOCATION_COMP_GENERIC"))
+    end
+
+    gran = vmm_allocation_granularity(dev; compress=want_compress)
+    mapped_size = cld(Int(bytesize), gran) * gran
+
+    handle_ref = Ref{CUmemGenericAllocationHandle}(0)
+    prop_ref = Ref(_vmm_alloc_prop(dev; compress=want_compress))
+    res = unchecked_cuMemCreate(handle_ref, Csize_t(mapped_size), prop_ref, 0)
+    if res != SUCCESS && want_compress && fallback
+        # Fallback cleanly if hardware compression pool (compbits) is exhausted or unavailable
+        want_compress = false
+        gran = vmm_allocation_granularity(dev; compress=false)
+        mapped_size = cld(Int(bytesize), gran) * gran
+        prop_ref = Ref(_vmm_alloc_prop(dev; compress=false))
+        res = unchecked_cuMemCreate(handle_ref, Csize_t(mapped_size), prop_ref, 0)
+    end
+    res == SUCCESS || throw_api_error(res)
+    handle = handle_ref[]
+
+    # Verify granted allocation properties from the driver (mandatory per CUDA VMM spec)
+    out_prop_ref = Ref(CUmemAllocationProp(ntuple(_ -> UInt8(0), Val(32))))
+    granted_compressed = false
+    va_ptr = CUdeviceptr(0)
+    mapped = false
+    try
+        cuMemGetAllocationPropertiesFromHandle(out_prop_ref, handle)
+        granted_compressed =
+            out_prop_ref[].allocFlags.compressionType == Cuchar(CU_MEM_ALLOCATION_COMP_GENERIC)
+
+        # Reserve granularity-aligned (typically 2 MiB) virtual address range
+        va_ref = Ref{CUdeviceptr}(0)
+        cuMemAddressReserve(va_ref, Csize_t(mapped_size), Csize_t(gran), CUdeviceptr(0), 0)
+        va_ptr = va_ref[]
+
+        # Map physical handle into reserved virtual address range
+        cuMemMap(va_ptr, Csize_t(mapped_size), Csize_t(0), handle, 0)
+        mapped = true
+
+        # Enable device read/write access
+        _vmm_set_access(va_ptr, mapped_size, dev)
+    catch
+        if mapped && va_ptr != 0
+            unchecked_cuMemUnmap(va_ptr, Csize_t(mapped_size))
+        end
+        if va_ptr != 0
+            unchecked_cuMemAddressFree(va_ptr, Csize_t(mapped_size))
+        end
+        if handle != 0
+            unchecked_cuMemRelease(handle)
+        end
+        rethrow()
+    end
+
+    return VMMDeviceMemory(dev, ctx, reinterpret(CuPtr{Cvoid}, va_ptr), handle,
+                           Int(bytesize), mapped_size, gran, compress, granted_compressed)
+end
+
+alloc(::Type{VMMDeviceMemory}, bytesize::Integer; dev::CuDevice=device(),
+      compress::Bool=true, fallback::Bool=true) =
+    alloc_vmm(bytesize; dev, compress, fallback)
+
+function free(mem::VMMDeviceMemory)
+    ptr = mem.ptr
+    handle = mem.handle
+    mapped_size = mem.mapped_size
+    if ptr == CU_NULL && handle == 0
+        return
+    end
+    # Clear fields first so repeated/finalizer calls are idempotent
+    mem.ptr = CU_NULL
+    mem.handle = CUmemGenericAllocationHandle(0)
+    mem.mapped_size = 0
+    mem.bytesize = 0
+
+    relaxed_capture_mode() do
+        va = reinterpret(CUdeviceptr, ptr)
+        if va != 0 && mapped_size > 0
+            cuMemUnmap(va, Csize_t(mapped_size))
+        end
+        if handle != 0
+            cuMemRelease(handle)
+        end
+        if va != 0 && mapped_size > 0
+            cuMemAddressFree(va, Csize_t(mapped_size))
+        end
+    end
+    return
+end
+
+
 ## host memory
 
 @public HostMemory, register, unregister, MEMHOSTALLOC_PORTABLE, MEMHOSTALLOC_DEVICEMAP, MEMHOSTREGISTER_IOMEMORY, MEMHOSTREGISTER_PORTABLE, MEMHOSTREGISTER_DEVICEMAP, MEMHOSTREGISTER_IOMEMORY
@@ -564,7 +787,7 @@ function unsafe_copy2d!(dst::Union{Ptr{T},CuPtr{T},CuArrayPtr{T}}, dstTyp::Type{
         src::Ptr,
         0,
         0
-    elseif srcTyp == DeviceMemory
+    elseif srcTyp == DeviceMemory || srcTyp == VMMDeviceMemory
         CU_MEMORYTYPE_DEVICE,
         0,
         src::CuPtr,
@@ -586,7 +809,7 @@ function unsafe_copy2d!(dst::Union{Ptr{T},CuPtr{T},CuArrayPtr{T}}, dstTyp::Type{
         dst::Ptr,
         0,
         0
-    elseif dstTyp == DeviceMemory
+    elseif dstTyp == DeviceMemory || dstTyp == VMMDeviceMemory
         CU_MEMORYTYPE_DEVICE,
         0,
         dst::CuPtr,
@@ -656,7 +879,7 @@ function unsafe_copy3d!(dst::Union{Ptr{T},CuPtr{T},CuArrayPtr{T}}, dstTyp::Type{
         src::Ptr + srcOffset,
         0,
         0
-    elseif srcTyp == DeviceMemory
+    elseif srcTyp == DeviceMemory || srcTyp == VMMDeviceMemory
         CU_MEMORYTYPE_DEVICE,
         0,
         src::CuPtr + srcOffset,
@@ -678,7 +901,7 @@ function unsafe_copy3d!(dst::Union{Ptr{T},CuPtr{T},CuArrayPtr{T}}, dstTyp::Type{
         dst::Ptr + dstOffset,
         0,
         0
-    elseif dstTyp == DeviceMemory
+    elseif dstTyp == DeviceMemory || dstTyp == VMMDeviceMemory
         CU_MEMORYTYPE_DEVICE,
         0,
         dst::CuPtr + dstOffset,

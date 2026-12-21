@@ -117,6 +117,19 @@ include("resources.jl")
 include("array.jl")
 include("refpointer.jl")
 
+# Convenience namespace matching `Mem.alloc_vmm(; compress=true)` style
+module Mem
+    using ..CUDACore: AbstractMemory, DeviceMemory, VMMDeviceMemory, CompressibleDeviceMemory,
+                      HostMemory, UnifiedMemory, ArrayMemory,
+                      alloc, alloc_vmm, free,
+                      supports_generic_compression, vmm_allocation_granularity, is_compressed
+    export AbstractMemory, DeviceMemory, VMMDeviceMemory, CompressibleDeviceMemory,
+           HostMemory, UnifiedMemory, ArrayMemory,
+           alloc, alloc_vmm, free,
+           supports_generic_compression, vmm_allocation_granularity, is_compressed
+end
+@public Mem
+
 # compiler implementation
 include("compiler/compilation.jl")
 include("compiler/execution.jl")

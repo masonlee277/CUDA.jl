@@ -274,7 +274,7 @@ end
 # CPU in ways that we don't see. (known captures don't take ownership, see `take_ownership!`)
 function can_handoff(managed::Managed{M}, stream::CuStream) where {M}
   source = managed.stream
-  M == DeviceMemory && managed.synchronizing && !managed.captured &&
+  (M == DeviceMemory || M == VMMDeviceMemory) && managed.synchronizing && !managed.captured &&
     source.order !== nothing && stream.order !== nothing && source.ctx == stream.ctx
 end
 
@@ -330,7 +330,7 @@ function take_ownership!(managed::Managed{M}; state=active_state(),
   end
 
   # accessing memory on another device: ensure the data is ready and accessible
-  if M == DeviceMemory && state.context != managed.mem.ctx
+  if (M == DeviceMemory || M == VMMDeviceMemory) && state.context != managed.mem.ctx
     maybe_synchronize(managed)
     source_device = managed.mem.dev
 
@@ -346,8 +346,10 @@ function take_ownership!(managed::Managed{M}; state=active_state(),
 
     # Context peer access doesn't cover stream-ordered allocations. Only change
     # permissions on our own pool, never on memory imported with unsafe_wrap.
-    if managed.owned_allocation && managed.mem.async && pool_peer_access_supported()
+    if M == DeviceMemory && managed.owned_allocation && managed.mem.async && pool_peer_access_supported()
       enable_pool_peer_access!(device_pool(source_device).pool, state.device)
+    elseif M == VMMDeviceMemory && managed.mem.mapped_size > 0 && pointer(managed.mem) != CU_NULL
+      _vmm_set_access(managed.mem, state.device)
     end
   end
 
@@ -423,7 +425,7 @@ function Base.convert(::Type{Ptr{T}}, managed::Managed{M}) where {T,M}
     ptr == C_NULL && return ptr
 
     # accessing memory on the CPU: only allowed for host or unified allocations
-    if M == DeviceMemory
+    if M == DeviceMemory || M == VMMDeviceMemory
       throw(ArgumentError(
           """cannot take the CPU address of GPU memory.
 
