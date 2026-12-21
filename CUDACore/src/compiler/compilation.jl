@@ -24,6 +24,10 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     ptx::VersionNumber
     rdc::Bool = false
     ptxas_flags::Tuple{Vararg{String}} = default_ptxas_flags
+    # the aliasing pattern of the kernel's array arguments, see `alias_key`
+    alias_key::UInt64 = 0
+    # whether to mark loads from arrays the kernel doesn't write to as invariant
+    alias_invariant::Bool = false
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -31,6 +35,8 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.ptx, h)
     h = hash(params.rdc, h)
     h = hash(params.ptxas_flags, h)
+    h = hash(params.alias_key, h)
+    h = hash(params.alias_invariant, h)
 
     return h
 end
@@ -300,6 +306,8 @@ end
                                          arch=nothing, cap=nothing, ptx=nothing,
                                          codegen=default_codegen, rdc=false,
                                          ptxas_flags=default_ptxas_flags,
+                                         alias_key::Integer=UInt64(0),
+                                         alias_invariant::Bool=false,
                                          kernel_param_budget=nothing, kwargs...)
     codegen in (:nvptx, :nvvm) ||
         throw(ArgumentError("`codegen` must be one of :nvptx, :nvvm; got $(repr(codegen))"))
@@ -373,7 +381,8 @@ end
                                  feature_set=llvm_sm.feature_set, backend=codegen,
                                  system_atomics, debuginfo=true, kwargs...)
     ptxas_flags = ptxas_flags_tuple(ptxas_flags)
-    params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags)
+    params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
+                                  alias_key=UInt64(alias_key), alias_invariant)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).

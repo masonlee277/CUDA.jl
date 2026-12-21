@@ -158,6 +158,13 @@ with different compiler options.
     tt = argument_types(call.arguments)
     kernel_compile(call.backend, call.f, tt; kwargs...)
 end
+# specialize on how the arrays in the arguments alias (see `alias_key`)
+@inline function kernel_compile(call::KernelCall{LLVMBackend}; kwargs...)
+    tt = argument_types(call.arguments)
+    kernel_compile(call.backend, call.f, tt;
+                   alias_invariant=ARGUMENT_INVARIANT_LOADS[],
+                   alias_key=alias_key(call.f, call.arguments), kwargs...)
+end
 
 # `Tuple{map(Core.Typeof, args)...}`, without mapping or splatting
 @inline @generated function argument_types(args::Tuple)
@@ -284,7 +291,7 @@ end
 ## high-level @cuda interface
 
 const MACRO_KWARGS = (:dynamic, :launch, :backend)
-const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level, :minthreads, :maxthreads, :blocks_per_sm, :maxregs, :fastmath, :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
+const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level, :alias_key, :alias_invariant, :minthreads, :maxthreads, :blocks_per_sm, :maxregs, :fastmath, :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
 const LAUNCH_KWARGS = (:cooperative, :dependent, :blocks, :threads, :clustersize, :shmem,
                        :stream)
 
@@ -886,9 +893,14 @@ struct HostKernel{F,TT} <: AbstractKernel{F,TT}
     state::KernelState
     # the arguments the kernel takes as a pointer to a copy in device memory, if any
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
+    # the aliasing pattern of the arguments the kernel was compiled for (see `alias_key`),
+    # and the pre-boxed compiler options to compile it for others with
+    alias_key::UInt64
+    kwargs::Any
 end
-HostKernel{F,TT}(f, fun::CuFunction, state::KernelState) where {F,TT} =
-    HostKernel{F,TT}(f, fun, state, nothing)
+HostKernel{F,TT}(f, fun::CuFunction, state::KernelState,
+                 param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}=nothing) where {F,TT} =
+    HostKernel{F,TT}(f, fun, state, param_spill, UInt64(0), NamedTuple())
 
 @doc (@doc AbstractKernel) HostKernel
 
@@ -909,8 +921,41 @@ end
 @inline Core.kwcall(kwargs::NamedTuple, kernel::HostKernel, args::Vararg{Any,N}) where {N} =
     convert_and_launch(kernel, kernel.f, args; kwargs...)
 
-@inline kernel_launch(::LLVMBackend, kernel::HostKernel, arguments::Tuple; kwargs...) =
+@inline function kernel_launch(::LLVMBackend, kernel::HostKernel{F,TT}, arguments::Tuple;
+                               kwargs...) where {F,TT}
+    # a kernel that is specialized on how its arguments alias may only be launched with
+    # arguments that alias the same way
+    if kernel.alias_key != 0
+        key = matches_signature(arguments, TT) ? alias_key(kernel.f, arguments) : UInt64(0)
+        if key != kernel.alias_key
+            kernel = respecialize(kernel, key, get(kwargs, :threads, 1))
+        end
+    end
     launch_converted(kernel, arguments; kwargs...)
+end
+
+@noinline function respecialize(kernel::HostKernel{F,TT}, key::UInt64,
+                                threads::CuDim) where {F,TT}
+    respec = _respecialize(kernel.f, TT, kernel.kwargs, key)
+    dim = CuDim3(threads)
+    nthreads = Int(dim.x) * Int(dim.y) * Int(dim.z)
+    if nthreads > max_threads_per_block(respec.fun) &&
+       nthreads <= max_threads_per_block(kernel.fun) &&
+       !haskey(kernel.kwargs, :maxthreads)
+        # launch geometry was chosen for the specialized cubin; bound the respecialized
+        # cubin so its register usage still fits the requested block dimensions
+        respec = _respecialize_maxthreads(kernel.f, TT, kernel.kwargs, key,
+                                          (Int(dim.x), Int(dim.y), Int(dim.z)))
+    end
+    return respec
+end
+
+@noinline _respecialize(f::F, ::Type{TT}, kw::NamedTuple, key::UInt64) where {F,TT} =
+    cufunction(f, TT; kw..., alias_key=key)::HostKernel{F,TT}
+
+@noinline _respecialize_maxthreads(f::F, ::Type{TT}, kw::NamedTuple, key::UInt64,
+                                   maxthreads::Dims{3}) where {F,TT} =
+    cufunction(f, TT; kw..., maxthreads, alias_key=key)::HostKernel{F,TT}
 
 """
     version(k::HostKernel)
@@ -1015,16 +1060,23 @@ function cufunction(f::F, tt::TT=Tuple{}; kwargs...) where {F,TT}
     if haskey(kw, :ptxas_flags)
         kw = merge(kw, (; ptxas_flags=ptxas_flags_tuple(kw.ptxas_flags)))
     end
+    if haskey(kw, :alias_key) && !(kw.alias_key isa UInt64)
+        kw = merge(kw, (; alias_key=UInt64(kw.alias_key)))
+    end
     linked = GPUCompiler.cached_lookup(KernelLinker(F, tt, kw), LinkedKernel, F, tt,
                                        (context(), kw))
-    return HostKernel{F,tt}(f, linked.fun, linked.state, linked.param_spill)
+    key = get(kw, :alias_key, UInt64(0))
+    return HostKernel{F,tt}(f, linked.fun, linked.state, linked.param_spill,
+                            key, linked.kwargs)
 end
 
-# a kernel loaded in a context, as `cufunction` caches it
+# a kernel loaded in a context, as `cufunction` caches it. `kwargs` (without `:alias_key`)
+# is pre-boxed once here so cache hits don't allocate when constructing `HostKernel`.
 struct LinkedKernel
     fun::CuFunction
     state::KernelState
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
+    kwargs::Any
 end
 
 # what `cufunction` calls when the kernel isn't cached: a callable struct rather than a
@@ -1060,8 +1112,10 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         # session-local, so they live in the results struct's linear cache rather than being
         # persisted; the scan is almost always over a single entry (one `===` comparison).
         ctx = cuda.context
+        respecialize_kw = Base.structdiff(values(kwargs), NamedTuple{(:alias_key,)})
         for (cached_ctx, fun, state) in res.kernels
-            cached_ctx === ctx && return LinkedKernel(fun, state, res.param_spill)
+            cached_ctx === ctx &&
+                return LinkedKernel(fun, state, res.param_spill, respecialize_kw)
         end
         fun = link_kernel(res.image::Vector{UInt8}, res.entry::String, res.relocations)
         record_link!()
@@ -1073,7 +1127,7 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         if ccall(:jl_generating_output, Cint, ()) != 1
             push!(res.kernels, (ctx, fun, state))
         end
-        return LinkedKernel(fun, state, res.param_spill)
+        return LinkedKernel(fun, state, res.param_spill, respecialize_kw)
     end
 end
 
