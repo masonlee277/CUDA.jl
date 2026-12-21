@@ -68,6 +68,20 @@ end
   account!(memory_stats(state.device), sz)
   return mem
 end
+@inline function _pool_alloc(::Type{VMMDeviceMemory}, sz, state)
+  mem = retry_reclaim(isnothing) do
+    memory_limit_exceeded(sz) && return nothing
+    try
+      alloc(VMMDeviceMemory, sz; dev=state.device, compress=true, fallback=true)
+    catch err
+      isa(err, OutOfGPUMemoryError) || rethrow()
+      return nothing
+    end
+  end
+  mem === nothing && throw(OutOfGPUMemoryError(sz))
+  account!(memory_stats(state.device), mem.mapped_size)
+  return mem
+end
 @inline function _pool_alloc(::Type{UnifiedMemory}, sz, state)
   # NOTE: allocating unified memory rarely fails, as it is only backed by physical memory
   #       when used. when host memory runs out, the OS kills the process on a page fault
@@ -156,6 +170,81 @@ end
     end
     owned_allocation && account!(memory_stats(mem.dev), -sizeof(mem))
 end
+@inline function _stream_handle_isdone(handle::CUstream)
+    res = unchecked_cuStreamQuery(handle)
+    if res == ERROR_NOT_READY
+        return false
+    elseif res == SUCCESS
+        return true
+    elseif res == ERROR_STREAM_CAPTURE_UNSUPPORTED
+        return nothing
+    else
+        throw_api_error(res)
+    end
+end
+function _release_vmm_after_stream(mem::VMMDeviceMemory, stream::CuStream,
+                                   stream_ctx::CuContext, generation::Int)
+    (mem.mapped_size == 0 && pointer(mem) == CU_NULL) && return
+    free_ctx = free_context(mem)
+    free_ctx === nothing && return
+    # Never query or record events on a capturing stream; defer VMM release until capture ends.
+    if isvalid(stream) && is_capturing(stream)
+        defer_release(free, mem; ctx=free_ctx, blocking=false)
+        return
+    end
+    # VMM unmap/release/free are host-synchronous; gate behind stream completion event
+    # when work is still in flight, or release immediately when the stream is already idle.
+    capturing = false
+    gate = @lock stream_disposal_lock begin
+        released = release_stream(stream, stream_ctx, generation)
+        if released === nothing
+            nothing
+        else
+            handle, ctx = released
+            context!(ctx) do
+                done = relaxed_capture_mode(() -> _stream_handle_isdone(handle))
+                if done === nothing
+                    capturing = true
+                    nothing
+                elseif done
+                    nothing
+                else
+                    relaxed_capture_mode() do
+                        ev = CuEvent(EVENT_DISABLE_TIMING)
+                        res = unchecked_cuEventRecord(ev, handle)
+                        if res == ERROR_STREAM_CAPTURE_UNSUPPORTED
+                            capturing = true
+                            nothing
+                        elseif res == SUCCESS
+                            ev
+                        else
+                            throw_api_error(res)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if capturing
+        defer_release(free, mem; ctx=free_ctx, blocking=false)
+    elseif gate === nothing
+        context!(free_ctx) do
+            free(mem)
+        end
+    else
+        hold!(ReleaseAction(free, mem, free_ctx, false), gate)
+    end
+    return
+end
+@inline function _pool_free(mem::VMMDeviceMemory, stream::CuStream, stream_ctx::CuContext,
+                            generation::Int, owned_allocation::Bool, ::Attachment)
+    mapped = mem.mapped_size
+    if mapped == 0 && pointer(mem) == CU_NULL
+      return
+    end
+    _release_vmm_after_stream(mem, stream, stream_ctx, generation)
+    owned_allocation && account!(memory_stats(mem.dev), -mapped)
+end
 @inline function _pool_free(mem::Union{UnifiedMemory,HostMemory}, stream::CuStream,
                             stream_ctx::CuContext, generation::Int, owned_allocation::Bool,
                             attachment::Attachment)
@@ -188,6 +277,10 @@ function free_context(mem::DeviceMemory)
   mem.async || return nothing
   ctx = context(mem.dev)
   return isvalid(ctx) ? ctx : nothing
+end
+function free_context(mem::VMMDeviceMemory)
+  isvalid(mem.ctx) && return mem.ctx
+  return nothing
 end
 function free_context(mem::Union{UnifiedMemory,HostMemory})
   isvalid(mem.ctx) && return mem.ctx

@@ -571,6 +571,8 @@ end
     for memory in managed
         if memory isa Managed{DeviceMemory}
             f(memory)
+        elseif memory isa Managed{VMMDeviceMemory}
+            f(memory)
         elseif memory isa Managed{UnifiedMemory}
             f(memory)
         elseif memory isa Managed{HostMemory}

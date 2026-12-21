@@ -1,5 +1,6 @@
-export CuArray, CuVector, CuMatrix, CuVecOrMat, cu, is_device, is_unified, is_host
-@public supports_hmm, enable_synchronization!, unsafe_free!, fill, ones, zeros, resize!
+export CuArray, CuVector, CuMatrix, CuVecOrMat, CuVMMCompressedArray, cu, is_device, is_unified, is_host
+@public supports_hmm, enable_synchronization!, unsafe_free!, fill, ones, zeros, resize!,
+        zeros_vmm, wrap_vmm_array
 
 
 ## array type
@@ -150,6 +151,74 @@ Base.unaliascopy(A::CuArray) = copy(A)
 const CuVector{T} = CuArray{T,1}
 const CuMatrix{T} = CuArray{T,2}
 const CuVecOrMat{T} = Union{CuVector{T},CuMatrix{T}}
+
+"""
+    CuVMMCompressedArray{T,N}
+
+Alias for `CuArray{T,N,VMMDeviceMemory}`: a standard `CuArray` backed by CUDA VMM
+physical allocations requesting hardware lossless Compute Data Compression
+(`CU_MEM_ALLOCATION_COMP_GENERIC`). Transparently interoperates with Oceananigans,
+`StaticDeviceArray`, argument aliasing, KernelAbstractions, and `CUDA.capture`.
+"""
+const CuVMMCompressedArray{T,N} = CuArray{T,N,VMMDeviceMemory}
+
+"""
+    wrap_vmm_array(mem::VMMDeviceMemory, ::Type{T}, dims::Dims{N};
+                   own::Bool=true, as_device_memory::Bool=false) -> CuArray{T,N}
+
+Wrap an existing `VMMDeviceMemory` allocation as a `CuArray{T,N,VMMDeviceMemory}` (or as
+`CuArray{T,N,DeviceMemory}` when `as_device_memory=true`, with a safe VMM cleanup finalizer).
+"""
+function wrap_vmm_array(mem::VMMDeviceMemory, ::Type{T}, dims::Dims{N};
+                        own::Bool=true, as_device_memory::Bool=false) where {T,N}
+  check_eltype("wrap_vmm_array", T)
+  maxsize = prod(dims) * aligned_sizeof(T)
+  maxsize <= mem.mapped_size ||
+    throw(ArgumentError("Requested array size ($maxsize B) exceeds VMM mapped size ($(mem.mapped_size) B)"))
+  if as_device_memory
+    devmem = DeviceMemory(mem.dev, mem.ctx, mem.ptr, maxsize, false)
+    managed = Managed(devmem; owned_allocation=false)
+    reclaim_fn = own ? function (m::Managed{DeviceMemory})
+      # Defer via release -> defer_release so GC finalizers never call CUDA APIs directly
+      # and CUDA.capture leases are respected before releasing the VMM allocation.
+      release(m) do mgd
+        defer_release(mgd; blocking=false, ctx=nothing) do mgd2
+          _release_vmm_after_stream(mem, mgd2.stream, mgd2.stream_ctx, mgd2.generation)
+        end
+      end
+      return
+    end : Returns(nothing)
+    data = DataRef(reclaim_fn, managed)
+    return CuArray{T,N}(data, dims; maxsize, offset=0)
+  else
+    # Note: owned_allocation=false because alloc_vmm did not go through _pool_alloc's account!
+    managed = Managed(mem; owned_allocation=false)
+    data = DataRef(own ? pool_free : Returns(nothing), managed)
+    return CuArray{T,N}(data, dims; maxsize, offset=0)
+  end
+end
+
+"""
+    zeros_vmm([T=Float32], dims...; compress::Bool=true, fallback::Bool=true,
+              as_device_memory::Bool=false) -> CuArray
+
+Allocate a zero-initialized `CuArray` backed by CUDA VMM (`cuMemCreate` +
+`CU_MEM_ALLOCATION_COMP_GENERIC` when supported).
+"""
+function zeros_vmm(::Type{T}, dims::Dims{N}; compress::Bool=true, fallback::Bool=true,
+                   as_device_memory::Bool=false) where {T,N}
+  bytes = prod(dims) * aligned_sizeof(T)
+  mem = relaxed_capture_mode() do
+    alloc_vmm(bytes; compress, fallback)
+  end
+  arr = wrap_vmm_array(mem, T, dims; own=true, as_device_memory)
+  fill!(arr, zero(T))
+  return arr
+end
+zeros_vmm(::Type{T}, dims::Vararg{Integer,N}; kwargs...) where {T,N} =
+  zeros_vmm(T, convert(Dims{N}, dims); kwargs...)
+zeros_vmm(dims::Vararg{Integer,N}; kwargs...) where {N} =
+  zeros_vmm(Float32, convert(Dims{N}, dims); kwargs...)
 
 # unspecified memory allocation
 const default_memory = let str = Preferences.@load_preference("default_memory", "device")
@@ -418,9 +487,10 @@ device(A::CuArray) = device(A.data[].mem.ctx)
 memory_type(x::CuArray) = memory_type(typeof(x))
 memory_type(::Type{<:CuArray{<:Any,<:Any,M}}) where {M} = @isdefined(M) ? M : Any
 
-is_device(a::CuArray) = memory_type(a) == DeviceMemory
+is_device(a::CuArray) = memory_type(a) == DeviceMemory || memory_type(a) == VMMDeviceMemory
 is_unified(a::CuArray) = memory_type(a) == UnifiedMemory
 is_host(a::CuArray) = memory_type(a) == HostMemory
+is_compressed(a::CuArray) = a.data[].mem isa VMMDeviceMemory && is_compressed(a.data[].mem)
 
 
 ## derived types
@@ -470,7 +540,7 @@ The `type` argument indicates what kind of pointer to return, either a GPU-acces
     `type=UnifiedMemory`, as this does not indicate where the pointer will be accessed from.
 """
 @inline function Base.pointer(x::StridedCuArray{T}, i::Integer=1; type=DeviceMemory) where T
-    PT = if type == DeviceMemory
+    PT = if type == DeviceMemory || type == VMMDeviceMemory
       CuPtr{T}
     elseif type == HostMemory
       Ptr{T}
@@ -656,7 +726,7 @@ else
 typetagdata(a::Array, i=1) = ccall(:jl_array_typetagdata, Ptr{UInt8}, (Any,), a) + i - 1
 end
 function typetagdata(a::CuArray, i=1; type=DeviceMemory)
-  PT = if type == DeviceMemory
+  PT = if type == DeviceMemory || type == VMMDeviceMemory
     CuPtr{UInt8}
   elseif type == HostMemory
     Ptr{UInt8}

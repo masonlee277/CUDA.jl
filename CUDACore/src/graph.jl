@@ -108,7 +108,7 @@ end
             _pool_alloc(B, sz, (; state..., stream=alloc_stream))
         end
 
-        if B != DeviceMemory
+        if B != DeviceMemory && B != VMMDeviceMemory
             # other memory can be accessed by the CPU, so wait for the allocation right away
             res = relaxed_capture_mode(() -> unchecked_synchronize(alloc_stream))
             res == SUCCESS || throw_api_error(res)
