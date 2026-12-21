@@ -13,13 +13,16 @@ import Adapt
 
 """
     CUDABackend(; prefer_blocks=false, always_inline=false, fastmath=false, rdc=false,
-                  maxregs=nothing)
+                  maxregs=nothing, clustersize=nothing)
 
 KernelAbstractions backend for CUDA. `fastmath=true` enables the same floating-point
 optimizations as `@cuda fastmath=true`, including flushing `Float32` subnormals to zero.
 The default follows Julia's `--math-mode` setting. `rdc=true` compiles kernels as
 relocatable device code, like `@cuda rdc=true`. `maxregs` caps the number of registers
-allocated per thread, like `@cuda maxregs=...` (`nothing` leaves it uncapped).
+allocated per thread, like `@cuda maxregs=...` (`nothing` leaves it uncapped). `clustersize`
+specifies Hopper/Blackwell (`sm_90+`) thread block cluster dimensions (`Int` or 1-to-3
+tuple, e.g. `(1, 4, 1)`) forwarded to both kernel compilation and `cuLaunchKernelEx`
+(`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`).
 """
 struct CUDABackend <: KI.Backend
     prefer_blocks::Bool
@@ -27,26 +30,32 @@ struct CUDABackend <: KI.Backend
     fastmath::Bool
     rdc::Bool
     maxregs::Union{Nothing,Int}
+    clustersize::Union{Nothing,Dims{3}}
 
     function CUDABackend(prefer_blocks::Bool, always_inline::Bool, fastmath::Bool,
-                         rdc::Bool, maxregs::Union{Nothing,Integer})
+                         rdc::Bool, maxregs::Union{Nothing,Integer},
+                         clustersize=nothing)
         if maxregs !== nothing
             (!(maxregs isa Bool) && maxregs > 0) ||
                 throw(ArgumentError("`maxregs` must be `nothing` or a positive integer, got $(repr(maxregs))"))
             maxregs = Int(maxregs)
         end
-        return new(prefer_blocks, always_inline, fastmath, rdc, maxregs)
+        norm_clustersize = CUDACore.normalize_clustersize(clustersize)
+        return new(prefer_blocks, always_inline, fastmath, rdc, maxregs, norm_clustersize)
     end
 end
 
 CUDABackend(; prefer_blocks=false, always_inline=false,
-              fastmath=Base.JLOptions().fast_math == 1, rdc=false, maxregs=nothing) =
-    CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs)
+              fastmath=Base.JLOptions().fast_math == 1, rdc=false,
+              maxregs=nothing, clustersize=nothing) =
+    CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs, clustersize)
 CUDABackend(prefer_blocks, always_inline) = CUDABackend(; prefer_blocks, always_inline)
 CUDABackend(prefer_blocks, always_inline, fastmath) =
     CUDABackend(; prefer_blocks, always_inline, fastmath)
 CUDABackend(prefer_blocks, always_inline, fastmath, rdc) =
     CUDABackend(; prefer_blocks, always_inline, fastmath, rdc)
+CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs) =
+    CUDABackend(; prefer_blocks, always_inline, fastmath, rdc, maxregs)
 
 @inline KI.allocate(::CUDABackend, ::Type{T}, dims::Tuple; unified::Bool = false) where T = CuArray{T, length(dims), unified ? UnifiedMemory : default_memory}(undef, dims)
 
@@ -131,21 +140,32 @@ KI.argconvert(::CUDABackend, arg) = cudaconvert(arg)
 struct CompiledKernel{K,F}
     kernel::K
     f::F
+    clustersize::Union{Nothing,Dims{3}}
 end
+CompiledKernel(kernel::K, f::F) where {K,F} = CompiledKernel{K,F}(kernel, f, nothing)
 
 function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=nothing, kwargs...) where {F,TT}
     cf = cudaconvert(f)
     alias_invariant = CUDACore.ARGUMENT_INVARIANT_LOADS[]
     alias_key = CUDACore.default_alias_key(typeof(cf), tt)
     maxregs = backend.maxregs
-    kernel = if maxregs === nothing
+    kw = values(kwargs)
+    clustersize = haskey(kw, :clustersize) ?
+        CUDACore.normalize_clustersize(kw.clustersize) : backend.clustersize
+    kernel = if maxregs === nothing && clustersize === nothing
         cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
                    alias_invariant, alias_key, kwargs...)
-    else
+    elseif clustersize === nothing
         cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
                    maxregs, alias_invariant, alias_key, kwargs...)
+    elseif maxregs === nothing
+        cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
+                   clustersize, alias_invariant, alias_key, kwargs...)
+    else
+        cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
+                   maxregs, clustersize, alias_invariant, alias_key, kwargs...)
     end
-    KI.Kernel(backend, CompiledKernel(kernel, f))
+    KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
 end
 
 # passes the arguments on as a tuple, like calling the `HostKernel` does
@@ -155,8 +175,14 @@ function KI.launch(obj::KI.Kernel{CUDABackend}, groups::Dims{3}, items::Dims{3},
     if haskey(kwargs, :threads) || haskey(kwargs, :blocks)
         throw(ArgumentError("KernelInterface kernels take `numgroups`, `workgroupsize` or `ndrange`, not `threads` or `blocks`"))
     end
-    CUDACore.convert_and_launch(obj.kern.kernel, obj.kern.f, args;
-                                threads=items, blocks=groups, kwargs...)
+    clustersize = obj.kern.clustersize
+    if clustersize === nothing || haskey(kwargs, :clustersize)
+        CUDACore.convert_and_launch(obj.kern.kernel, obj.kern.f, args;
+                                    threads=items, blocks=groups, kwargs...)
+    else
+        CUDACore.convert_and_launch(obj.kern.kernel, obj.kern.f, args;
+                                    threads=items, blocks=groups, clustersize, kwargs...)
+    end
     return
 end
 

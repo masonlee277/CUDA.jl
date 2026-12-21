@@ -10,15 +10,16 @@ pointing to a statically-allocated piece of shared memory. The type should be st
 inferable and the dimensions should be constant, or an error will be thrown and the
 generator function will be called dynamically.
 """
-@inline function CuStaticSharedArray(::Type{T}, dims::Tuple) where {T}
+@inline function CuStaticSharedArray(::Type{T}, dims::Tuple, ::Val{Align}=Val(32)) where {T, Align}
     N = length(dims)
     len = prod(dims)
     # NOTE: this relies on const-prop to forward the literal length to the generator.
     #       maybe we should include the size in the type, like StaticArrays does?
-    ptr = emit_shmem(T, Val(len))
+    ptr = emit_shmem(T, Val(len), Val(Align))
     CuDeviceArray{T,N,AS.Shared}(ptr, dims)
 end
-CuStaticSharedArray(::Type{T}, len::Integer) where {T} = CuStaticSharedArray(T, (len,))
+CuStaticSharedArray(::Type{T}, len::Integer, align::Val=Val(32)) where {T} =
+    CuStaticSharedArray(T, (len,), align)
 
 macro cuStaticSharedMem(T, dims)
     Base.depwarn("@cuStaticSharedMem is deprecated, please use the CuStaticSharedArray function", :CuStaticSharedArray)
@@ -97,7 +98,8 @@ end
 
 # get a pointer to shared memory, with known (static) or zero length (dynamic shared memory)
 @llvmgenerated builder function emit_shmem(::Type{T},
-                                           ::Val{len}=Val(0))::LLVMPtr{T,AS.Shared} where {T,len}
+                                           ::Val{len}=Val(0),
+                                           ::Val{req_align}=Val(32))::LLVMPtr{T,AS.Shared} where {T,len,req_align}
     T_int8 = LLVM.Int8Type()
     T_ptr = convert(LLVMType, LLVMPtr{T,AS.Shared})
 
@@ -129,9 +131,9 @@ end
         gv.initializer = null(gv_typ)
     end
     # by requesting a larger-than-datatype alignment, we might be able to vectorize.
-    # we pick 32 bytes here, since WMMA instructions require 32-byte alignment.
-    # TODO: Make the alignment configurable
-    align = 32
+    # we pick 32 bytes by default, since WMMA instructions require 32-byte alignment,
+    # while TMA staging tiles can request 128-byte alignment via `Val(128)`.
+    align = Int(req_align)
     if isbitstype(T)
         align = max(align, Base.datatype_alignment(T))
     else # isbitsunion etc

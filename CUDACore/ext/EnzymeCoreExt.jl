@@ -33,7 +33,8 @@ function EnzymeCore.compiler_job_from_backend(backend::CUDABackend, @nospecializ
     return GPUCompiler.CompilerJob(mi, CUDACore.compiler_config(CUDACore.device();
                                                                fastmath=backend.fastmath,
                                                                rdc=backend.rdc,
-                                                               maxregs=backend.maxregs))
+                                                               maxregs=backend.maxregs,
+                                                               clustersize=backend.clustersize))
 end
 
 function metaf(config, fn, args::Vararg{Any, N}) where N

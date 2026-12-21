@@ -24,11 +24,26 @@ end
 @device_function @inline compute_capability() = SimpleVersion(sm_major(), sm_minor())
 @device_function @inline ptx_isa_version() = SimpleVersion(ptx_major(), ptx_minor())
 
-for cap in (sv"6.1", sv"7.0", sv"7.2", sv"8.0", sv"9.0")
+for cap in (sv"6.1", sv"7.0", sv"7.2", sv"8.0", sv"9.0", sv"10.0")
     local requirement = Symbol("require_sm_", cap.major, cap.minor)
     local message = "requires compute capability $(cap.major).$(cap.minor) or higher"
     @eval @device_function @inline $requirement() =
         GPUCompiler.@static_assert compute_capability() >= $cap $message
+end
+
+@device_function @inline function require_sm_90a()
+    GPUCompiler.@static_assert(
+        (compute_capability() == sv"9.0" && sm_features() == UInt32(ArchFeatures)) ||
+        (compute_capability() >= sv"10.0" && sm_features() != UInt32(BaselineFeatures)),
+        "requires sm_90a, sm_100f, or sm_100a target feature set"
+    )
+end
+
+@device_function @inline function require_sm_100a_or_f()
+    GPUCompiler.@static_assert(
+        compute_capability() >= sv"10.0" && sm_features() != UInt32(BaselineFeatures),
+        "requires sm_100a or sm_100f target feature set"
+    )
 end
 
 # Feature set encoded in the `.target` directive: one of `:baseline`, `:family`, `:arch`.

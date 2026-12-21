@@ -32,6 +32,23 @@ const AliasKey = Union{UInt64,AliasPartition}
 @inline normalize_alias_key(key::AliasKey) = key
 @inline normalize_alias_key(key::Integer) = UInt64(key)
 
+# Normalize `clustersize` to `nothing` (no cluster / trivial 1x1x1) or a positive 3-tuple of Ints.
+function normalize_clustersize(clustersize)
+    clustersize === nothing && return nothing
+    if clustersize isa Bool || (clustersize isa Tuple && any(x -> x isa Bool, clustersize))
+        throw(ArgumentError("`clustersize` must be `nothing`, a positive integer, or a 1-to-3 tuple of positive integers, got $(repr(clustersize))"))
+    end
+    dim = try
+        CuDim3(clustersize)
+    catch
+        throw(ArgumentError("`clustersize` must be `nothing`, a positive integer, or a 1-to-3 tuple of positive integers, got $(repr(clustersize))"))
+    end
+    (dim.x > 0 && dim.y > 0 && dim.z > 0) ||
+        throw(ArgumentError("`clustersize` dimensions must be positive, got $(repr(clustersize))"))
+    (dim.x == 1 && dim.y == 1 && dim.z == 1) && return nothing
+    return (Int(dim.x), Int(dim.y), Int(dim.z))
+end
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
@@ -321,6 +338,7 @@ end
                                          ptxas_flags=default_ptxas_flags,
                                          alias_key::Union{Integer,AliasPartition}=UInt64(0),
                                          alias_invariant::Bool=false,
+                                         clustersize=nothing,
                                          kernel_param_budget=nothing, kwargs...)
     codegen in (:nvptx, :nvvm) ||
         throw(ArgumentError("`codegen` must be one of :nvptx, :nvvm; got $(repr(codegen))"))
@@ -390,9 +408,18 @@ end
     system_atomics = !(Sys.iswindows() && sm < v"7.0") && !(is_tegra() && sm < v"7.2")
 
     # create GPUCompiler objects
-    target = PTXCompilerTarget(; cap=base_version(llvm_sm), ptx=llvm_ptx,
-                                 feature_set=llvm_sm.feature_set, backend=codegen,
-                                 system_atomics, debuginfo=true, kwargs...)
+    norm_clustersize = normalize_clustersize(clustersize)
+    # Emit compile-time `.reqnctapercluster` / `nvvm.cluster_dim` metadata only on sm_90+
+    # and when the loaded GPUCompiler supports `PTXCompilerTarget.clustersize`.
+    target = if norm_clustersize !== nothing && sm >= v"9.0" && hasfield(PTXCompilerTarget, :clustersize)
+        PTXCompilerTarget(; cap=base_version(llvm_sm), ptx=llvm_ptx,
+                            feature_set=llvm_sm.feature_set, backend=codegen,
+                            system_atomics, debuginfo=true, clustersize=norm_clustersize, kwargs...)
+    else
+        PTXCompilerTarget(; cap=base_version(llvm_sm), ptx=llvm_ptx,
+                            feature_set=llvm_sm.feature_set, backend=codegen,
+                            system_atomics, debuginfo=true, kwargs...)
+    end
     ptxas_flags = ptxas_flags_tuple(ptxas_flags)
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant)

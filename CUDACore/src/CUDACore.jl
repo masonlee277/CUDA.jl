@@ -129,6 +129,7 @@ include("graph.jl")
 # array implementation
 include("utilities.jl")
 include("texture.jl")
+include("tensormap.jl")
 
 # integrations and specialized functionality
 include("broadcast.jl")
