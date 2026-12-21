@@ -231,6 +231,62 @@ function alias_key(f::F, args::Tuple) where {F}
     end
 end
 
+# compile-time count of alias leaves in a type `T`, mirroring `_alias_extents` without
+# querying `alias_pointer_offset` inside a `@generated` generator
+@inline function _alias_leaf_count(::Type{T}) where {T}
+    if !(T isa DataType) || !isconcretetype(T)
+        return 0
+    elseif alias_pointer_offset(T) !== nothing
+        return 1
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        return _field_alias_leaf_count(T)
+    else
+        return 0
+    end
+end
+
+@inline @generated function _field_alias_leaf_count(::Type{T}) where {T}
+    (T isa DataType && !Base.isvatuple(T)) || return 0
+    n = fieldcount(T)
+    n == 0 && return 0
+    ft1 = fieldtype(T, 1)
+    if n > 1 && ft1 isa DataType && isconcretetype(ft1) && all(i -> fieldtype(T, i) === ft1, 2:n)
+        return :($n * _alias_leaf_count($ft1))
+    end
+    terms = Expr[]
+    for i in 1:n
+        ft = fieldtype(T, i)
+        ft isa DataType && isconcretetype(ft) || continue
+        push!(terms, :(_alias_leaf_count($ft)))
+    end
+    isempty(terms) && return 0
+    return foldl((a, b) -> :($a + $b), terms)
+end
+
+# canonical `alias_key` when all `L` leaves are pairwise disjoint
+@inline function disjoint_alias_key(L::Int)
+    if 2 <= L <= MAX_ALIAS_LEAVES
+        return 0xfedcba9876543210 & (typemax(UInt64) >> (4 * (MAX_ALIAS_LEAVES - L)))
+    elseif MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES
+        return ALL_DISJOINT_KEY
+    else
+        return UInt64(0)
+    end
+end
+
+"""
+    default_alias_key(::Type{F}, ::Type{TT}) -> UInt64
+
+Return the all-disjoint `alias_key` for a converted callable of type `F` and converted
+argument types `TT`, or `UInt64(0)` when argument aliasing is disabled or the leaf count
+is outside `2:MAX_DISJOINT_LEAVES`.
+"""
+@inline function default_alias_key(::Type{F}, ::Type{TT}) where {F,TT<:Tuple}
+    ARGUMENT_ALIASING[] || return UInt64(0)
+    L = _alias_leaf_count(F) + _field_alias_leaf_count(TT)
+    return disjoint_alias_key(L)
+end
+
 function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::AnyCUDAJob))
     key = job.config.params.alias_key
     key == 0 && return nothing

@@ -119,7 +119,10 @@ struct CompiledKernel{K,F}
 end
 
 function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=nothing, kwargs...) where {F,TT}
-    kernel = cufunction(cudaconvert(f), tt; name, backend.always_inline, backend.fastmath, backend.rdc, kwargs...)
+    cf = cudaconvert(f)
+    kernel = cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
+                        alias_invariant=CUDACore.ARGUMENT_INVARIANT_LOADS[],
+                        alias_key=CUDACore.default_alias_key(typeof(cf), tt), kwargs...)
     KI.Kernel(backend, CompiledKernel(kernel, f))
 end
 
@@ -413,7 +416,9 @@ PrecompileTools.@compile_workload try
     F = typeof(obj.f)
     precompile(Tuple{typeof(KI.kernel_function), CUDABackend, F, Type{tt}})
     # `cufunction` calls this from a closure that inference does not follow.
-    precompile(Tuple{typeof(Core.kwcall), @NamedTuple{name::Nothing, always_inline::Bool, fastmath::Bool, rdc::Bool},
+    precompile(Tuple{typeof(Core.kwcall),
+                     @NamedTuple{name::Nothing, always_inline::Bool, fastmath::Bool, rdc::Bool,
+                                 alias_invariant::Bool, alias_key::UInt64},
                      typeof(CUDACore.cufunction_link), Core.MethodInstance})
     K = KI.Kernel{CUDABackend, CUDACore.CUDAKernels.CompiledKernel{CUDACore.HostKernel{F, tt}, F}}
     precompile(Tuple{typeof(KI.launch), K, Dims{3}, Dims{3}, Tuple{typeof(ctx), Arr, KA.ConstArg{Arr}}})

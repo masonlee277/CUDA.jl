@@ -134,3 +134,62 @@ end
 @testset "versioninfo" begin
     @test occursin("CUDA toolchain", sprint(KI.versioninfo, CUDABackend()))
 end
+
+function ki_store_then_load!(y, x)
+    i = KI.get_global_id().x
+    if i <= length(y)
+        @inbounds begin
+            y[i] = 1f0
+            v = x[i]
+            y[i] = v + 1f0
+        end
+    end
+    return
+end
+
+@testset "argument aliasing" begin
+    backend = CUDABackend()
+    a = CUDA.zeros(Float32, 32)
+    b = CUDA.zeros(Float32, 32)
+
+    k = KI.@launch backend launch=false ki_store_then_load!(a, b)
+    @test k.kern.kernel.alias_key == CUDACore.disjoint_alias_key(2)
+    k(a, b; ndrange=32)
+    @test all(==(1f0), Array(a))
+
+    # aliased launch respecializes soundly
+    fill!(a, 0f0)
+    k(a, a; ndrange=32)
+    @test all(==(2f0), Array(a))
+
+    # explicit alias_key=0 override is respected
+    tt = Tuple{typeof(cudaconvert(a)), typeof(cudaconvert(b))}
+    k0 = KI.kernel_function(backend, ki_store_then_load!, tt; alias_key=UInt64(0))
+    @test k0.kern.kernel.alias_key == 0
+    fill!(a, 0f0)
+    k0(a, a; ndrange=32)
+    @test all(==(2f0), Array(a))
+
+    # closure capturing a CuArray participates in default_alias_key and respecializes soundly
+    let y_cap = a
+        closure_kernel!(x) = ki_store_then_load!(y_cap, x)
+        kc = KI.kernel_function(backend, closure_kernel!, Tuple{typeof(cudaconvert(b))})
+        @test kc.kern.kernel.alias_key == CUDACore.disjoint_alias_key(2)
+        fill!(a, 0f0)
+        fill!(b, 0f0)
+        kc(b; ndrange=32)
+        @test all(==(1f0), Array(a))
+        fill!(a, 0f0)
+        kc(a; ndrange=32)
+        @test all(==(2f0), Array(a))
+    end
+
+    # CUDA.capture works with KI kernels
+    fill!(a, 0f0)
+    fill!(b, 0f0)
+    g_ki = CUDA.capture() do
+        k(a, b; ndrange=32)
+    end
+    CUDA.launch(CUDA.instantiate(g_ki))
+    @test all(==(1f0), Array(a))
+end

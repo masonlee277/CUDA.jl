@@ -149,3 +149,187 @@ end
     KI.@launch CUDABackend(; prefer_blocks=true) ndrange=length(A) ki_store_index!(A)
     @test Array(A) == 1:1024
 end
+
+KA.@kernel function ka_store_then_load!(y, x)
+    i = KA.@index(Global)
+    @inbounds begin
+        y[i] = 1f0
+        v = x[i]
+        y[i] = v + 1f0
+    end
+end
+
+struct KAReadOnlyTable{A}
+    data::A
+end
+Base.@propagate_inbounds Base.getindex(t::KAReadOnlyTable, i) = t.data[i]
+Adapt.adapt_structure(to::CUDA.KernelAdaptor, t::KAReadOnlyTable) =
+    KAReadOnlyTable(Adapt.adapt(to, t.data))
+CUDACore.alias_invariant(::Type{<:KAReadOnlyTable}) = true
+
+struct KAConstTripleF32
+    a::Float32
+    b::Float32
+    c::Float32
+end
+
+KA.@kernel function ka_const_selective!(y, @Const(x), z)
+    i = KA.@index(Global)
+    @inbounds begin
+        t = x[i]
+        y[i] = t.a + t.b + t.c + z[i]
+    end
+end
+
+KA.@kernel function ka_fastmath_alias!(y, x)
+    i = KA.@index(Global)
+    @inbounds begin
+        y[i] = 1f0
+        v = x[i]
+        y[i] = v / (v + 3f0) + 1f0
+    end
+end
+
+KA.@kernel function ka_highreg_alias!(y, x)
+    i = KA.@index(Global)
+    @inbounds begin
+        vals = ntuple(k -> x[i, k], Val(70))
+        y[i, 1] = 1f0
+        s = 0f0
+        for k in 1:70
+            s += vals[k]
+        end
+        y[i, 1] = s
+    end
+end
+
+KA.@kernel function ka_many_selective!(arrs, tbl)
+    i = KA.@index(Global)
+    @inbounds begin
+        v1 = arrs[2][i]
+        arrs[1][i] = 1f0
+        v2 = arrs[2][i]
+        arrs[1][i] = v1 + v2 + tbl[i]
+    end
+end
+
+@testset "argument aliasing" begin
+    backend = CUDABackend()
+    a = CUDA.zeros(Float32, 32)
+    b = CUDA.zeros(Float32, 32)
+
+    # disjoint KA launch gets !alias.scope / !noalias and eliminates the dead first store
+    k = ka_store_then_load!(backend, 32)
+    ir = sprint(io -> CUDA.@device_code_llvm io=io raw=true debuginfo=:none k(a, b; ndrange=32))
+    @test occursin("!alias.scope", ir)
+    @test occursin("!noalias", ir)
+    @test !occursin("store float 1.000000e+00", ir)
+    @test all(==(1f0), Array(a))
+
+    # aliased launch and overlapping views respecialize soundly
+    fill!(a, 0f0)
+    k(a, a; ndrange=32)
+    @test all(==(2f0), Array(a))
+
+    fill!(a, 0f0)
+    k(view(a, 1:16), view(a, 17:32); ndrange=16)
+    @test all(==(1f0), Array(a)[1:16])
+
+    fill!(a, 0f0)
+    k(view(a, 1:16), view(a, 1:32); ndrange=16)
+    @test all(==(2f0), Array(a)[1:16])
+
+    # dynamic-workgroupsize KA launches work for both disjoint and aliased arguments,
+    # including when the aliased cubin needs more registers than the disjoint cubin
+    k_dyn = ka_store_then_load!(backend)
+    fill!(a, 0f0)
+    fill!(b, 0f0)
+    k_dyn(a, b; ndrange=32)
+    @test all(==(1f0), Array(a))
+    fill!(a, 0f0)
+    k_dyn(a, a; ndrange=32)
+    @test all(==(2f0), Array(a))
+
+    a_hr = CUDA.zeros(Float32, 1024, 70)
+    b_hr = CUDA.ones(Float32, 1024, 70)
+    k_hr = ka_highreg_alias!(backend)
+    k_hr(a_hr, b_hr; ndrange=1024)
+    @test all(==(70f0), Array(view(a_hr, :, 1)))
+    fill!(a_hr, 0f0)
+    k_hr(a_hr, a_hr; ndrange=1024)
+    @test all(==(0f0), Array(view(a_hr, :, 1)))
+
+    # disabling ARGUMENT_ALIASING disables !alias.scope on KA launches
+    old_aliasing = CUDACore.ARGUMENT_ALIASING[]
+    try
+        CUDACore.ARGUMENT_ALIASING[] = false
+        ir_off = sprint(io -> CUDA.@device_code_llvm io=io raw=true debuginfo=:none k(a, b; ndrange=32))
+        @test !occursin("!alias.scope", ir_off)
+    finally
+        CUDACore.ARGUMENT_ALIASING[] = old_aliasing
+    end
+
+    # @Const on a KA kernel gets selective ld.global.nc via alias_invariant(Const)
+    x_tri = CUDA.fill(KAConstTripleF32(1f0, 2f0, 3f0), 32)
+    z_f32 = CUDA.fill(4f0, 32)
+    k_const = ka_const_selective!(backend, 32)
+    ir_const = sprint(io -> CUDA.@device_code_llvm io=io raw=true debuginfo=:none k_const(a, x_tri, z_f32; ndrange=32))
+    @test occursin("!alias.scope", ir_const)
+    @test length(collect(eachmatch(r"!invariant\.load", ir_const))) == 3
+    ptx_const = sprint(io -> CUDA.@device_code_ptx io=io k_const(a, x_tri, z_f32; ndrange=32))
+    @test length(collect(eachmatch(r"ld\.global\.nc\.", ptx_const))) == 3
+    @test length(collect(eachmatch(r"ld\.global\.(?!nc\.)", ptx_const))) == 1
+    @test all(==(10f0), Array(a))
+
+    # backend compiler options (fastmath=true) are preserved across aliased respecialize
+    k_fm = ka_fastmath_alias!(CUDABackend(; fastmath=true), 32)
+    fill!(a, 0f0)
+    ptx_fm = sprint(io -> CUDA.@device_code_ptx io=io k_fm(a, a; ndrange=32))
+    @test occursin("div.approx.ftz.f32", ptx_fm) || occursin("rcp.approx.ftz.f32", ptx_fm)
+    @test !occursin("div.rn.f32", ptx_fm)
+    @test all(≈(1.25f0), Array(a))
+
+    # 25-array KA kernel with alias_invariant table gets ALL_DISJOINT_KEY, !noalias, and selective ld.global.nc
+    arrs24 = ntuple(_ -> CUDA.ones(Float32, 32), 24)
+    tbl = KAReadOnlyTable(CUDA.fill(5f0, 32))
+    k25 = ka_many_selective!(backend, 32)
+    ir25 = sprint(io -> CUDA.@device_code_llvm io=io raw=true debuginfo=:none k25(arrs24, tbl; ndrange=32))
+    @test occursin("!alias.scope", ir25)
+    @test occursin("!noalias", ir25)
+    @test length(collect(eachmatch(r"!invariant\.load", ir25))) == 1
+    ptx25 = sprint(io -> CUDA.@device_code_ptx io=io k25(arrs24, tbl; ndrange=32))
+    @test length(collect(eachmatch(r"ld\.global\.nc\.", ptx25))) == 1
+    @test length(collect(eachmatch(r"ld\.global\.(?!nc\.)", ptx25))) == 1
+    @test all(==(7f0), Array(arrs24[1]))
+
+    # aliased 25-array launch falls back soundly (v1=0, write 1, v2=1, tbl=5 -> 6f0; unsound would give 5f0)
+    fill!(arrs24[1], 0f0)
+    aliased24 = (arrs24[1], arrs24[1], arrs24[3:24]...)
+    k25(aliased24, tbl; ndrange=32)
+    @test all(==(6f0), Array(arrs24[1]))
+
+    # >=40 heterogeneous argument types compute default_alias_key with 0 host allocations
+    let vecT = typeof(cudaconvert(a)),
+        hetero_tt = Tuple{ntuple(i -> isodd(i) ? vecT : Val{i}, 40)...}
+        check_default_key(::Type{TT}) where {TT} = CUDACore.default_alias_key(typeof(identity), TT)
+        alloc_default_key(::Type{TT}) where {TT} = @allocated CUDACore.default_alias_key(typeof(identity), TT)
+        @test check_default_key(hetero_tt) == CUDACore.ALL_DISJOINT_KEY
+        @test alloc_default_key(hetero_tt) == 0
+    end
+
+    # CUDA.capture works with KA kernels (disjoint and aliased)
+    fill!(a, 0f0)
+    fill!(b, 0f0)
+    g_disj = CUDA.capture() do
+        k(a, b; ndrange=32)
+    end
+    CUDA.launch(CUDA.instantiate(g_disj))
+    @test all(==(1f0), Array(a))
+
+    fill!(a, 0f0)
+    g_alias = CUDA.capture() do
+        k(a, a; ndrange=32)
+    end
+    CUDA.launch(CUDA.instantiate(g_alias))
+    @test all(==(2f0), Array(a))
+end
