@@ -111,6 +111,7 @@ mutable struct CuStream
     Base.@atomic valid::Bool
 
     const ctx::Union{Nothing,CuContext}
+    const green_ctx::Union{Nothing,CuGreenContext}
 
     # when destroyed by the garbage collector, an event recorded right before, which
     # captures the work that was submitted to the stream (a `CuEvent`, if any)
@@ -136,9 +137,33 @@ mutable struct CuStream
         ctx = current_context()
         # make sure memory last used on this stream can be released after destroying it
         disposal_stream(ctx)
-        obj = new(handle_ref[], true, ctx, nothing, 0, StreamOrder())
+        obj = new(handle_ref[], true, ctx, nothing, nothing, 0, StreamOrder())
         # destroying a stream from a finalizer is deferred, as with all resources
         # (see `retire!`), also so that memory that was last used on it can be freed first
+        resource_finalizer(obj)
+        return obj
+    end
+
+    """
+        CuStream(gctx::CuGreenContext; flags=STREAM_NON_BLOCKING, priority=0)
+
+    Create a non-blocking CUDA stream bound to green context `gctx`. Kernels launched on
+    this stream execute exclusively on the SM partition provisioned to `gctx`, while sharing
+    device memory allocations with the device's primary context.
+    """
+    function CuStream(gctx::CuGreenContext;
+                      flags::CUstream_flags=STREAM_NON_BLOCKING,
+                      priority::Integer=0)
+        flags == STREAM_NON_BLOCKING ||
+            throw(ArgumentError("Green context streams require `flags=STREAM_NON_BLOCKING`"))
+        isvalid(gctx) ||
+            throw(ArgumentError("Cannot create a stream from a destroyed CuGreenContext"))
+        handle_ref = Ref{CUstream}()
+        cuGreenCtxStreamCreate(handle_ref, gctx, UInt32(flags), Cint(priority))
+
+        ctx = gctx.ctx
+        disposal_stream(ctx)
+        obj = new(handle_ref[], true, ctx, gctx, nothing, 0, StreamOrder())
         resource_finalizer(obj)
         return obj
     end
@@ -160,23 +185,23 @@ mutable struct CuStream
 
         # memory is never used on a stream that CUDA.jl doesn't own (see `isborrowed`),
         # so there's nothing to order or to release
-        own || return new(handle, true, ctx, nothing, 0, nothing)
+        own || return new(handle, true, ctx, nothing, nothing, 0, nothing)
 
         status = Ref{CUstreamCaptureStatus}()
         cuStreamIsCapturing(handle, status)
         status[] == CU_STREAM_CAPTURE_STATUS_NONE ||
             throw(ArgumentError("Cannot take ownership of a stream that is being captured"))
         disposal_stream(ctx)
-        obj = new(handle, true, ctx, nothing, 0, StreamOrder())
+        obj = new(handle, true, ctx, nothing, nothing, 0, StreamOrder())
         resource_finalizer(obj)
         return obj
     end
 
-    global default_stream() = new(convert(CUstream, C_NULL), true, nothing, nothing, 0, nothing)
+    global default_stream() = new(convert(CUstream, C_NULL), true, nothing, nothing, nothing, 0, nothing)
 
-    global legacy_stream() = new(convert(CUstream, 1), true, nothing, nothing, 0, nothing)
+    global legacy_stream() = new(convert(CUstream, 1), true, nothing, nothing, nothing, 0, nothing)
 
-    global per_thread_stream() = new(convert(CUstream, 2), true, nothing, nothing, 0, nothing)
+    global per_thread_stream() = new(convert(CUstream, 2), true, nothing, nothing, nothing, 0, nothing)
 end
 
 """
@@ -296,7 +321,9 @@ end
 function Base.show(io::IO, stream::CuStream)
     print(io, "CuStream(")
     @printf(io, "%p", stream.handle)
-    if stream.ctx !== nothing
+    if stream.green_ctx !== nothing
+        print(io, ", ", stream.green_ctx)
+    elseif stream.ctx !== nothing
         print(io, ", ", stream.ctx)
     end
     print(io, ")")

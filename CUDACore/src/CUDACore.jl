@@ -139,8 +139,9 @@ include("compiler/exceptions.jl")
 # aligned row-padded GPU arrays for automatic CoarsenedIndex vectorization
 include("padded_array.jl")
 
-# graphs
+# graphs & green contexts
 include("graph.jl")
+include("green_context.jl")
 
 # array implementation
 include("utilities.jl")

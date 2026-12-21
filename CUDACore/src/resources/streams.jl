@@ -4,6 +4,16 @@ function release_now(event::CuEvent)
   return
 end
 
+function release_now(gctx::CuGreenContext)
+  # (resources of a destroyed context are dropped, see `run_release`)
+  if isvalid(gctx.ctx)
+    unsafe_destroy!(gctx)
+  else
+    Base.@atomic gctx.valid = false
+  end
+  return
+end
+
 # memory that was last used on a stream may be retired after that stream, and released
 # after the stream has been destroyed. it then needs to wait for the work that was submitted
 # to the stream, which is captured by an event recorded before destroying it.
@@ -17,17 +27,21 @@ function release_now(stream::CuStream)
       return
     end
     context!(stream.ctx) do
-      event = CuEvent(EVENT_DISABLE_TIMING)
-      cuEventRecord(event, stream)
-      stream.final_event = event
+      if stream.green_ctx === nothing || isvalid(stream.green_ctx)
+        event = CuEvent(EVENT_DISABLE_TIMING)
+        cuEventRecord(event, stream)
+        stream.final_event = event
+      end
       cuStreamDestroy_v2(stream)
     end
     Base.@atomic stream.valid = false
     # keep the final event alive until the work has finished, as memory that was last used
     # on the stream may be retired later on. (it's read while holding the lock)
-    hold!(ReleaseAction(s -> @lock(stream_disposal_lock, s.final_event = nothing),
-                        stream, nothing, false),
-          stream.final_event)
+    if stream.final_event !== nothing
+      hold!(ReleaseAction(s -> @lock(stream_disposal_lock, s.final_event = nothing),
+                          stream, nothing, false),
+            stream.final_event)
+    end
   end
   return
 end
