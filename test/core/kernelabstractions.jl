@@ -213,6 +213,16 @@ KA.@kernel function ka_many_selective!(arrs, tbl)
     end
 end
 
+KA.@kernel function ka_dup56_selective!(out, adv, fields, @Const(tbl))
+    i = KA.@index(Global)
+    @inbounds begin
+        v1 = adv.u[i] + adv.v[i] + adv.w[i]
+        out[i] = 1f0
+        v2 = fields.u[i] + fields.v[i] + fields.w[i]
+        out[i] = v1 + v2 + fields.rest[end][i] + tbl[i]
+    end
+end
+
 @testset "argument aliasing" begin
     backend = CUDABackend()
     a = CUDA.zeros(Float32, 32)
@@ -307,6 +317,60 @@ end
     aliased24 = (arrs24[1], arrs24[1], arrs24[3:24]...)
     k25(aliased24, tbl; ndrange=32)
     @test all(==(6f0), Array(arrs24[1]))
+
+    # 56-array KA kernel with 3 read-only duplicates (like advecting velocity + model fields)
+    # respecializes to AliasPartition with !noalias, selective ld.global.nc, sound write-read
+    # hazard when output is duplicated, CUDA.capture compatibility, and 0 extra host allocs
+    out56 = CUDA.zeros(Float32, 32)
+    u56 = CUDA.fill(2f0, 32)
+    v56 = CUDA.fill(3f0, 32)
+    w56 = CUDA.fill(4f0, 32)
+    rest48 = ntuple(_ -> CUDA.ones(Float32, 32), 48)
+    tbl56 = CUDA.fill(5f0, 32)
+    adv56 = (u=u56, v=v56, w=w56)
+    fields56 = (u=u56, v=v56, w=w56, rest=rest48)
+    k56 = ka_dup56_selective!(backend, 32)
+    k56(out56, adv56, fields56, tbl56; ndrange=32)
+    @test all(==(24f0), Array(out56))
+
+    # both the default ALL_DISJOINT_KEY and respecialized AliasPartition cubins eliminate the
+    # dead store and emit selective ld.global.nc for @Const(tbl)
+    k56_ir = sprint(io -> CUDA.@device_code_llvm io=io raw=true debuginfo=:none k56(out56, adv56, fields56, tbl56; ndrange=32))
+    @test occursin("!noalias", k56_ir)
+    @test !occursin("store float 1.000000e+00", k56_ir)
+    k56_ptx = sprint(io -> CUDA.@device_code_ptx io=io k56(out56, adv56, fields56, tbl56; ndrange=32))
+    @test length(collect(eachmatch(r"ld\.global\.nc\.", k56_ptx))) == 2
+
+    # adversarial: output aliased with adv.u and fields.u preserves write-then-read hazard
+    fill!(out56, 0f0)
+    k56(out56, (u=out56, v=v56, w=w56), (u=out56, v=v56, w=w56, rest=rest48), tbl56; ndrange=32)
+    # v1 = 0+3+4 = 7, out = 1, v2 = 1+3+4 = 8, rest = 1, tbl = 5 -> 21f0 (unsound would give 20f0)
+    @test all(==(21f0), Array(out56))
+
+    # CUDA.capture works with 56-array duplicate-pointer KA kernel
+    fill!(out56, 0f0)
+    g_dup56 = CUDA.capture() do
+        k56(out56, adv56, fields56, tbl56; ndrange=32)
+    end
+    CUDA.launch(CUDA.instantiate(g_dup56))
+    @test all(==(24f0), Array(out56))
+
+    # steady-state host allocations on 56-array duplicate-pointer KA kernel: no extra allocs
+    run_ka56(kern, o, a56, f56, t56) = (kern(o, a56, f56, t56; ndrange=32); nothing)
+    alloc56 = Dict{Bool,Int}()
+    old_aliasing56 = CUDACore.ARGUMENT_ALIASING[]
+    try
+        for flag in (false, true)
+            CUDACore.ARGUMENT_ALIASING[] = flag
+            run_ka56(k56, out56, adv56, fields56, tbl56)
+            run_ka56(k56, out56, adv56, fields56, tbl56)
+            CUDA.synchronize()
+            alloc56[flag] = @allocated run_ka56(k56, out56, adv56, fields56, tbl56)
+        end
+    finally
+        CUDACore.ARGUMENT_ALIASING[] = old_aliasing56
+    end
+    @test alloc56[true] <= alloc56[false]
 
     # >=40 heterogeneous argument types compute default_alias_key with 0 host allocations
     let vecT = typeof(cudaconvert(a)),

@@ -19,13 +19,26 @@ const default_ptxas_flags = let str = Preferences.@load_preference("ptxas_flags"
     Tuple(Base.shell_split(str))::Tuple{Vararg{String}}
 end
 
+const ALIAS_PARTITION_WORDS = 16
+
+# equivalence-class partition for >16 (up to 8*ALIAS_PARTITION_WORDS) array leaves,
+# storing each leaf's 1-based class id in one byte (8 leaves per UInt64 word)
+struct AliasPartition
+    words::NTuple{ALIAS_PARTITION_WORDS,UInt64}
+end
+
+const AliasKey = Union{UInt64,AliasPartition}
+
+@inline normalize_alias_key(key::AliasKey) = key
+@inline normalize_alias_key(key::Integer) = UInt64(key)
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
     rdc::Bool = false
     ptxas_flags::Tuple{Vararg{String}} = default_ptxas_flags
     # the aliasing pattern of the kernel's array arguments, see `alias_key`
-    alias_key::UInt64 = 0
+    alias_key::AliasKey = UInt64(0)
     # whether to mark loads from arrays the kernel doesn't write to as invariant
     alias_invariant::Bool = false
 end
@@ -306,7 +319,7 @@ end
                                          arch=nothing, cap=nothing, ptx=nothing,
                                          codegen=default_codegen, rdc=false,
                                          ptxas_flags=default_ptxas_flags,
-                                         alias_key::Integer=UInt64(0),
+                                         alias_key::Union{Integer,AliasPartition}=UInt64(0),
                                          alias_invariant::Bool=false,
                                          kernel_param_budget=nothing, kwargs...)
     codegen in (:nvptx, :nvvm) ||
@@ -382,7 +395,7 @@ end
                                  system_atomics, debuginfo=true, kwargs...)
     ptxas_flags = ptxas_flags_tuple(ptxas_flags)
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
-                                  alias_key=UInt64(alias_key), alias_invariant)
+                                  alias_key=normalize_alias_key(alias_key), alias_invariant)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).

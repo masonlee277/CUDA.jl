@@ -68,11 +68,17 @@ end
 end
 
 const MAX_ALIAS_LEAVES = 16
-const MAX_DISJOINT_LEAVES = 64
+const MAX_DISJOINT_LEAVES = 8 * ALIAS_PARTITION_WORDS
 
 # sentinel key indicating that every leaf is in its own disjoint class. cannot collide with
 # any `alias_partition` key because leaf 1 always gets class 0 (low nibble `0x0`).
 const ALL_DISJOINT_KEY = typemax(UInt64)
+
+@inline function alias_class(p::AliasPartition, j::Int)
+    w = ((j - 1) >> 3) + 1
+    shift = ((j - 1) & 7) << 3
+    return Int((p.words[w] >> shift) & 0xff)
+end
 
 # partition arrays into classes of overlapping ones, numbered by first appearance and
 # packed in 4 bits per array. returns 0 when all arrays are in a single class.
@@ -112,6 +118,66 @@ end
         overlap && return false
     end
     return true
+end
+
+# partition `MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES` arrays into transitive overlap
+# equivalence classes numbered by first appearance, packed one byte per leaf in `AliasPartition`
+@noinline function alias_partition_large(starts::NTuple{L,UInt}, stops::NTuple{L,UInt}) where {L}
+    unassigned = typemax(UInt128) >> (128 - L)
+    words = ntuple(_ -> UInt64(0), Val(ALIAS_PARTITION_WORDS))
+    nclasses = 0
+    @inbounds for seed in 1:L
+        bit_seed = UInt128(1) << (seed - 1)
+        (unassigned & bit_seed) == 0 && continue
+        unassigned &= ~bit_seed
+        nclasses += 1
+        c = UInt64(nclasses)
+        # no leaf `< seed` can overlap `seed` (any such leaf would have absorbed `seed`)
+        su, eu = starts[seed], stops[seed]
+        overlap = false
+        if su < eu && unassigned != 0
+            for v in seed+1:L
+                sv, ev = starts[v], stops[v]
+                overlap |= (sv < ev) & (su < ev) & (sv < eu)
+            end
+        end
+        if !overlap
+            w = ((seed - 1) >> 3) + 1
+            shift = ((seed - 1) & 7) << 3
+            words = Base.setindex(words, words[w] | (c << shift), w)
+            continue
+        end
+        frontier = bit_seed
+        component = bit_seed
+        while frontier != 0
+            u = trailing_zeros(frontier) + 1
+            frontier &= frontier - UInt128(1)
+            su, eu = starts[u], stops[u]
+            su < eu || continue
+            scan = unassigned
+            while scan != 0
+                v = trailing_zeros(scan) + 1
+                bit_v = scan & -scan
+                scan &= scan - UInt128(1)
+                sv, ev = starts[v], stops[v]
+                if (sv < ev) & (su < ev) & (sv < eu)
+                    unassigned &= ~bit_v
+                    frontier |= bit_v
+                    component |= bit_v
+                end
+            end
+        end
+        while component != 0
+            idx = trailing_zeros(component)
+            component &= component - UInt128(1)
+            w = (idx >> 3) + 1
+            shift = (idx & 7) << 3
+            words = Base.setindex(words, words[w] | (c << shift), w)
+        end
+    end
+    nclasses < 2 && return UInt64(0)
+    nclasses == L && return ALL_DISJOINT_KEY
+    return AliasPartition(words)
 end
 
 # collect `(starts, stops)` tuples of leaf extents across kernel arguments, or `nothing`
@@ -209,12 +275,13 @@ end
 end
 
 """
-    alias_key(f, args::Tuple) -> UInt64
+    alias_key(f, args::Tuple) -> AliasKey
 
 The aliasing pattern of the device arrays in converted kernel arguments: for up to
 `MAX_ALIAS_LEAVES` arrays, the class of each array packed in 4 bits in argument field
-order; for up to `MAX_DISJOINT_LEAVES` pairwise-disjoint arrays, `ALL_DISJOINT_KEY`; or
-0 for no information.
+order; for `MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES` arrays, `ALL_DISJOINT_KEY` when
+pairwise disjoint or an `AliasPartition` encoding the equivalence classes of overlapping
+arrays; or `UInt64(0)` for no information.
 """
 function alias_key(f::F, args::Tuple) where {F}
     ARGUMENT_ALIASING[] || return UInt64(0)
@@ -225,7 +292,7 @@ function alias_key(f::F, args::Tuple) where {F}
     if 2 <= L <= MAX_ALIAS_LEAVES
         return alias_partition(starts, stops)
     elseif MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES
-        return all_disjoint(starts, stops) ? ALL_DISJOINT_KEY : UInt64(0)
+        return all_disjoint(starts, stops) ? ALL_DISJOINT_KEY : alias_partition_large(starts, stops)
     else
         return UInt64(0)
     end
@@ -289,12 +356,15 @@ end
 
 function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::AnyCUDAJob))
     key = job.config.params.alias_key
-    key == 0 && return nothing
+    key === UInt64(0) && return nothing
     # `compile` runs in `initialization_world`, so invoke `_alias_leaves` in `job.world`
     # to see `alias_pointer_offset` methods defined by downstream packages.
     leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
-    if key == ALL_DISJOINT_KEY
+    if key === ALL_DISJOINT_KEY
         return [(arg, offset, j) for (j, (arg, offset, _)) in enumerate(leaves)]
+    elseif key isa AliasPartition
+        return [(arg, offset, alias_class(key, j))
+                for (j, (arg, offset, _)) in enumerate(leaves)]
     end
     return [(arg, offset, Int((key >> (4 * (j - 1))) & 0xf) + 1)
             for (j, (arg, offset, _)) in enumerate(leaves)]
@@ -303,16 +373,16 @@ end
 function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::AnyCUDAJob))
     job.config.params.alias_invariant && return true
     key = job.config.params.alias_key
-    key == 0 && return false
+    key === UInt64(0) && return false
     leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
     any(last, leaves) || return false
-    if key == ALL_DISJOINT_KEY
+    if key === ALL_DISJOINT_KEY
         return Int[j for (j, (_, _, inv)) in enumerate(leaves) if inv]
     end
     # only mark a class invariant when every leaf in the class opted in
     class_inv = Dict{Int,Bool}()
     for (j, (_, _, inv)) in enumerate(leaves)
-        c = Int((key >> (4 * (j - 1))) & 0xf) + 1
+        c = key isa AliasPartition ? alias_class(key, j) : Int((key >> (4 * (j - 1))) & 0xf) + 1
         class_inv[c] = get(class_inv, c, true) & inv
     end
     classes = Int[c for (c, inv) in class_inv if inv]

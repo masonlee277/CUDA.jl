@@ -895,7 +895,7 @@ struct HostKernel{F,TT} <: AbstractKernel{F,TT}
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
     # the aliasing pattern of the arguments the kernel was compiled for (see `alias_key`),
     # and the pre-boxed compiler options to compile it for others with
-    alias_key::UInt64
+    alias_key::AliasKey
     kwargs::Any
 end
 HostKernel{F,TT}(f, fun::CuFunction, state::KernelState,
@@ -925,37 +925,68 @@ end
                                kwargs...) where {F,TT}
     # a kernel that is specialized on how its arguments alias may only be launched with
     # arguments that alias the same way
-    if kernel.alias_key != 0
+    if kernel.alias_key !== UInt64(0)
         key = matches_signature(arguments, TT) ? alias_key(kernel.f, arguments) : UInt64(0)
-        if key != kernel.alias_key
+        if key !== kernel.alias_key
             kernel = respecialize(kernel, key, get(kwargs, :threads, 1))
         end
     end
     launch_converted(kernel, arguments; kwargs...)
 end
 
-@noinline function respecialize(kernel::HostKernel{F,TT}, key::UInt64,
-                                threads::CuDim) where {F,TT}
-    respec = _respecialize(kernel.f, TT, kernel.kwargs, key)
-    dim = CuDim3(threads)
-    nthreads = Int(dim.x) * Int(dim.y) * Int(dim.z)
-    if nthreads > max_threads_per_block(respec.fun) &&
-       nthreads <= max_threads_per_block(kernel.fun) &&
-       !haskey(kernel.kwargs, :maxthreads)
-        # launch geometry was chosen for the specialized cubin; bound the respecialized
-        # cubin so its register usage still fits the requested block dimensions
-        respec = _respecialize_maxthreads(kernel.f, TT, kernel.kwargs, key,
-                                          (Int(dim.x), Int(dim.y), Int(dim.z)))
-    end
-    return respec
+struct RespecializeKey{K<:AliasKey}
+    ctx::CuContext
+    kwargs::Any
+    alias_key::K
+end
+@inline Base.isequal(a::RespecializeKey{K}, b::RespecializeKey{K}) where {K} =
+    a.ctx === b.ctx && a.alias_key === b.alias_key &&
+    (a.kwargs === b.kwargs || isequal(a.kwargs, b.kwargs)::Bool)
+
+struct RespecializeLinker{K<:AliasKey}
+    ft::Type
+    tt::Type
+    kwargs::Any
+    alias_key::K
+end
+(l::RespecializeLinker)() = _respecialize_link(l.ft, l.tt, l.kwargs, l.alias_key)
+
+@noinline _respecialize_link(ft::Type, tt::Type, kw::NamedTuple, key::AliasKey)::LinkedKernel =
+    cufunction_link(methodinstance(ft, tt); kw..., alias_key=key)
+
+@inline function respecialize(kernel::HostKernel{F,TT}, key::AliasKey,
+                              threads::CuDim) where {F,TT}
+    linked = respecialize_linked(F, TT, kernel.fun, kernel.kwargs, key, threads)
+    return HostKernel{F,TT}(kernel.f, linked.fun, linked.state, linked.param_spill,
+                            key, linked.kwargs)
 end
 
-@noinline _respecialize(f::F, ::Type{TT}, kw::NamedTuple, key::UInt64) where {F,TT} =
-    cufunction(f, TT; kw..., alias_key=key)::HostKernel{F,TT}
+@noinline function respecialize_linked(::Type{F}, ::Type{TT}, fun::CuFunction,
+                                       @nospecialize(kwargs), key::K,
+                                       threads::CuDim) where {F,TT,K<:AliasKey}
+    linked = GPUCompiler.cached_lookup(RespecializeLinker(F, TT, kwargs, key),
+                                       LinkedKernel, F, TT,
+                                       RespecializeKey(context(), kwargs, key))
+    if linked.respecialize_maxthreads != typemax(Int)
+        dim = CuDim3(threads)
+        nthreads = Int(dim.x) * Int(dim.y) * Int(dim.z)
+        if nthreads > linked.respecialize_maxthreads &&
+           nthreads <= max_threads_per_block(fun)
+            # launch geometry was chosen for the specialized cubin; bound the respecialized
+            # cubin so its register usage still fits the requested block dimensions
+            return _respecialize_maxthreads(F, TT, kwargs, key,
+                                            (Int(dim.x), Int(dim.y), Int(dim.z)))
+        end
+    end
+    return linked
+end
 
-@noinline _respecialize_maxthreads(f::F, ::Type{TT}, kw::NamedTuple, key::UInt64,
-                                   maxthreads::Dims{3}) where {F,TT} =
-    cufunction(f, TT; kw..., maxthreads, alias_key=key)::HostKernel{F,TT}
+@noinline function _respecialize_maxthreads(::Type{F}, ::Type{TT}, kw::NamedTuple,
+                                            key::AliasKey, maxthreads::Dims{3})::LinkedKernel where {F,TT}
+    kw2 = merge(kw, (; maxthreads, alias_key=key))
+    return GPUCompiler.cached_lookup(KernelLinker(F, TT, kw2), LinkedKernel, F, TT,
+                                     (context(), kw2))
+end
 
 """
     version(k::HostKernel)
@@ -1060,8 +1091,8 @@ function cufunction(f::F, tt::TT=Tuple{}; kwargs...) where {F,TT}
     if haskey(kw, :ptxas_flags)
         kw = merge(kw, (; ptxas_flags=ptxas_flags_tuple(kw.ptxas_flags)))
     end
-    if haskey(kw, :alias_key) && !(kw.alias_key isa UInt64)
-        kw = merge(kw, (; alias_key=UInt64(kw.alias_key)))
+    if haskey(kw, :alias_key) && !(kw.alias_key isa AliasKey)
+        kw = merge(kw, (; alias_key=normalize_alias_key(kw.alias_key)))
     end
     linked = GPUCompiler.cached_lookup(KernelLinker(F, tt, kw), LinkedKernel, F, tt,
                                        (context(), kw))
@@ -1077,7 +1108,11 @@ struct LinkedKernel
     state::KernelState
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
     kwargs::Any
+    # max threads per block for respecialization checks, or `typemax(Int)` when `maxthreads` was given
+    respecialize_maxthreads::Int
 end
+
+respecialize_maxthreads(fun::CuFunction, kw::NamedTuple) = haskey(kw, :maxthreads) ? typemax(Int) : max_threads_per_block(fun)
 
 # what `cufunction` calls when the kernel isn't cached: a callable struct rather than a
 # closure, whose type would depend on the kernel's, compiling it (and the inlined
@@ -1115,7 +1150,8 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         respecialize_kw = Base.structdiff(values(kwargs), NamedTuple{(:alias_key,)})
         for (cached_ctx, fun, state) in res.kernels
             cached_ctx === ctx &&
-                return LinkedKernel(fun, state, res.param_spill, respecialize_kw)
+                return LinkedKernel(fun, state, res.param_spill, respecialize_kw,
+                                    respecialize_maxthreads(fun, respecialize_kw))
         end
         fun = link_kernel(res.image::Vector{UInt8}, res.entry::String, res.relocations)
         record_link!()
@@ -1127,7 +1163,8 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         if ccall(:jl_generating_output, Cint, ()) != 1
             push!(res.kernels, (ctx, fun, state))
         end
-        return LinkedKernel(fun, state, res.param_spill, respecialize_kw)
+        return LinkedKernel(fun, state, res.param_spill, respecialize_kw,
+                            respecialize_maxthreads(fun, respecialize_kw))
     end
 end
 

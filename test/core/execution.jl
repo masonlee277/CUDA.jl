@@ -2246,11 +2246,12 @@ end
         end
 
         function alloc_alias_key(f::F, dargs) where {F}
-            CUDACore.alias_key(f, dargs)
-            @allocated CUDACore.alias_key(f, dargs)
+            consume(fn::Fn, a::A) where {Fn,A} = (CUDACore.alias_key(fn, a); nothing)
+            consume(f, dargs)
+            @allocated consume(f, dargs)
         end
 
-        # exact boundary L = 16 (4-bit partial aliasing) vs L = 17 (all-disjoint fast path)
+        # exact boundary L = 16 (4-bit partial aliasing) vs L = 17 (large-kernel aliasing)
         arrs16 = ntuple(_ -> CUDA.zeros(Float32, 32), CUDACore.MAX_ALIAS_LEAVES)
         dargs16 = cudaconvert((arrs16,))
         k16 = CUDACore.alias_key(tuple_store_then_load, dargs16)
@@ -2267,9 +2268,15 @@ end
         arrs17 = ntuple(_ -> CUDA.zeros(Float32, 32), CUDACore.MAX_ALIAS_LEAVES + 1)
         @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((arrs17,))) == CUDACore.ALL_DISJOINT_KEY
         partial17 = (arrs17[1], arrs17[1], arrs17[3:end]...)
-        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((partial17,))) == 0
+        dpartial17 = cudaconvert((partial17,))
+        kp17 = CUDACore.alias_key(tuple_store_then_load, dpartial17)
+        @test kp17 isa CUDACore.AliasPartition
+        @test kp17 != 0 && kp17 != CUDACore.ALL_DISJOINT_KEY
+        src17 = CUDACore.GPUCompiler.methodinstance(typeof(tuple_store_then_load), typeof(dpartial17))
+        job17 = CUDACore.GPUCompiler.CompilerJob(src17, CUDACore.compiler_config(device(); alias_key=kp17))
+        @test [c for (_, _, c) in CUDACore.GPUCompiler.kernel_argument_alias_classes(job17)] == vcat([1, 1], 2:16)
 
-        for L in (20, 40, CUDACore.MAX_DISJOINT_LEAVES)
+        for L in (20, 56, 94, CUDACore.MAX_DISJOINT_LEAVES)
             arrs = ntuple(_ -> CUDA.zeros(Float32, 32), L)
             dargs = cudaconvert((arrs,))
             key = CUDACore.alias_key(tuple_store_then_load, dargs)
@@ -2283,15 +2290,40 @@ end
             @test length(classes) == L
             @test [c for (_, _, c) in classes] == collect(1:L)
 
-            # overlapping pair safely falls back to 0 (no unsound noalias)
+            # duplicate leaf pair gets the same class id while all other leaves remain distinct
             aliased = ntuple(j -> j == L ? arrs[1] : arrs[j], L)
-            @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((aliased,))) == 0
+            daliased = cudaconvert((aliased,))
+            ka = CUDACore.alias_key(tuple_store_then_load, daliased)
+            @test ka isa CUDACore.AliasPartition
+            @test alloc_alias_key(tuple_store_then_load, daliased) == 0
+            job_a = CUDACore.GPUCompiler.CompilerJob(src, CUDACore.compiler_config(device(); alias_key=ka))
+            @test [c for (_, _, c) in CUDACore.GPUCompiler.kernel_argument_alias_classes(job_a)] ==
+                  vcat(collect(1:L-1), [1])
+
+            # all leaves identical collapses to 1 class -> 0
+            all_same = ntuple(_ -> arrs[1], L)
+            @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((all_same,))) === UInt64(0)
         end
 
-        # partial overlap, adjacent slices, and empty slices at L = 20
+        # partial overlap, transitive overlap chain, adjacent slices, and empty slices at L = 20
         arrs20 = ntuple(_ -> CUDA.zeros(Float32, 32), 20)
         partial_ov = (view(a, 1:17), view(a, 17:32), arrs20[3:20]...)
-        @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((partial_ov,))) == 0
+        dpartial_ov = cudaconvert((partial_ov,))
+        kp_ov = CUDACore.alias_key(tuple_store_then_load, dpartial_ov)
+        @test kp_ov isa CUDACore.AliasPartition
+        src_ov = CUDACore.GPUCompiler.methodinstance(typeof(tuple_store_then_load), typeof(dpartial_ov))
+        job_ov = CUDACore.GPUCompiler.CompilerJob(src_ov, CUDACore.compiler_config(device(); alias_key=kp_ov))
+        @test [c for (_, _, c) in CUDACore.GPUCompiler.kernel_argument_alias_classes(job_ov)] == vcat([1, 1], 2:19)
+
+        # transitive overlap: leaf 1 [1:10] overlaps leaf 3 [8:18], which overlaps leaf 2 [15:24]
+        chain_ov = (view(a, 1:10), view(a, 15:24), view(a, 8:18), arrs20[4:20]...)
+        dchain_ov = cudaconvert((chain_ov,))
+        kc_ov = CUDACore.alias_key(tuple_store_then_load, dchain_ov)
+        @test kc_ov isa CUDACore.AliasPartition
+        src_ch = CUDACore.GPUCompiler.methodinstance(typeof(tuple_store_then_load), typeof(dchain_ov))
+        job_ch = CUDACore.GPUCompiler.CompilerJob(src_ch, CUDACore.compiler_config(device(); alias_key=kc_ov))
+        @test [c for (_, _, c) in CUDACore.GPUCompiler.kernel_argument_alias_classes(job_ch)] == vcat([1, 1, 1], 2:18)
+
         adjacent = (view(a, 1:16), view(a, 17:32), arrs20[3:20]...)
         @test CUDACore.alias_key(tuple_store_then_load, cudaconvert((adjacent,))) == CUDACore.ALL_DISJOINT_KEY
         with_empty = (a, view(a, 5:4), arrs20[3:20]...)
@@ -2327,9 +2359,9 @@ end
         k20(aliased20; threads=32)
         @test all(==(2f0), Array(arrs20[1]))
 
-        # HostKernel compiled for aliased (key == 0) remains sound when launched with disjoint args
+        # HostKernel compiled for AliasPartition respecializes soundly to disjoint and all-identical
         k20_aliased = @cuda launch=false tuple_store_then_load(aliased20)
-        @test k20_aliased.alias_key == 0
+        @test k20_aliased.alias_key isa CUDACore.AliasPartition
         fill!(arrs20[1], 0f0)
         fill!(arrs20[2], 0f0)
         k20_aliased(arrs20; threads=32)
@@ -2337,6 +2369,100 @@ end
         fill!(arrs20[1], 0f0)
         k20_aliased(aliased20; threads=32)
         @test all(==(2f0), Array(arrs20[1]))
+
+        # HostKernel compiled for all-identical (key == 0) remains sound for disjoint and aliased
+        all_same20 = ntuple(_ -> arrs20[1], 20)
+        k20_zero = @cuda launch=false tuple_store_then_load(all_same20)
+        @test k20_zero.alias_key === UInt64(0)
+        fill!(arrs20[1], 0f0)
+        fill!(arrs20[2], 0f0)
+        k20_zero(arrs20; threads=32)
+        @test all(==(1f0), Array(arrs20[1]))
+        fill!(arrs20[1], 0f0)
+        k20_zero(aliased20; threads=32)
+        @test all(==(2f0), Array(arrs20[1]))
+
+        # adversarial soundness at L = 56 and L = 94:
+        # nested structs with 3 read-only duplicates emit !noalias and eliminate redundant loads,
+        # while duplicating the WRITTEN output inside a nested struct preserves the write-then-read hazard
+        function nested_dup_load_store_load(out, dup_view, rest)
+            i = threadIdx().x
+            @inbounds begin
+                v1 = dup_view.u[i] + dup_view.v[i] + dup_view.w[i]
+                out[i] = 1f0
+                v2 = dup_view.u[i] + dup_view.v[i] + dup_view.w[i] + rest.fields.u[i]
+                out[i] = v1 + v2 + rest.extra[end][i]
+            end
+            return
+        end
+
+        for n_extra in (49, 87) # total leaves L = 1 + 3 + 3 + n_extra = 56, 94
+            out_arr = CUDA.zeros(Float32, 32)
+            u_arr = CUDA.fill(2f0, 32)
+            v_arr = CUDA.fill(3f0, 32)
+            w_arr = CUDA.fill(4f0, 32)
+            extras = ntuple(_ -> CUDA.ones(Float32, 32), n_extra)
+            dup_view = (u=u_arr, v=v_arr, w=w_arr)
+            rest_ro = (fields=(u=u_arr, v=v_arr, w=w_arr), extra=extras)
+            dargs_ro = cudaconvert((out_arr, dup_view, rest_ro))
+            @test CUDACore._field_alias_leaf_count(typeof(dargs_ro)) == n_extra + 7
+
+            key_ro = CUDACore.alias_key(nested_dup_load_store_load, dargs_ro)
+            @test key_ro isa CUDACore.AliasPartition
+            @test alloc_alias_key(nested_dup_load_store_load, dargs_ro) == 0
+
+            # read-only duplicates share class ids (2, 3, 4), distinct from output class 1 ->
+            # dead store `out[i] = 1f0` and 3 redundant reloads of dup_view.{u,v,w} are eliminated (5 loads, not 8)
+            io_ro = IOBuffer()
+            CUDA.code_llvm(io_ro, nested_dup_load_store_load, typeof(dargs_ro);
+                           kernel=true, raw=true, debuginfo=:none, alias_key=key_ro)
+            ir_ro = String(take!(io_ro))
+            @test occursin("!alias.scope", ir_ro)
+            @test occursin("!noalias", ir_ro)
+            @test !occursin("store float 1.000000e+00", ir_ro)
+            @test length(collect(eachmatch(r"\bload float\b", ir_ro))) == 5
+            @cuda threads=32 nested_dup_load_store_load(out_arr, dup_view, rest_ro)
+            # v1 = 2+3+4 = 9; v2 = 2+3+4+2 = 11; extra = 1 -> 21f0
+            @test all(==(21f0), Array(out_arr))
+
+            # adversarial: WRITTEN output `out_arr` is ALSO passed as `rest.fields.u` (and `dup_view.u`)
+            # -> all 3 share class 1 so `out[i] = 1f0` MUST be preserved and observed by both reads
+            fill!(out_arr, 0f0)
+            dup_wr = (u=out_arr, v=v_arr, w=w_arr)
+            rest_wr = (fields=(u=out_arr, v=v_arr, w=w_arr), extra=extras)
+            dargs_wr = cudaconvert((out_arr, dup_wr, rest_wr))
+            key_wr = CUDACore.alias_key(nested_dup_load_store_load, dargs_wr)
+            @test key_wr isa CUDACore.AliasPartition
+            @test key_wr !== key_ro
+            @cuda threads=32 nested_dup_load_store_load(out_arr, dup_wr, rest_wr)
+            # v1 = 0+3+4 = 7; out = 1; v2 = 1+3+4+1 = 9; extra = 1 -> 17f0 (unsound would give 15f0)
+            @test all(==(17f0), Array(out_arr))
+        end
+
+        # shifted partial overlap (start_y != start_x && stop_y != stop_x) with written output at L = 56
+        function partial_overlap_56(y, x, rest)
+            i = threadIdx().x
+            @inbounds begin
+                y[i + 4] = 1f0
+                v = x[i]
+                y[i + 4] = v + rest[end][i]
+            end
+            return
+        end
+        let rest54 = ntuple(_ -> CUDA.ones(Float32, 32), 54),
+            buf = CUDA.zeros(Float32, 40)
+            k_ov56 = @cuda launch=false partial_overlap_56(view(buf, 1:20), view(buf, 21:40), rest54)
+            @test k_ov56.alias_key === CUDACore.ALL_DISJOINT_KEY
+            k_ov56(view(buf, 1:20), view(buf, 21:40), rest54; threads=16)
+            @test all(==(1f0), Array(buf)[5:20])
+
+            fill!(buf, 0f0)
+            y_ov = view(buf, 1:20)
+            x_ov = view(buf, 5:24)
+            @test CUDACore.alias_key(partial_overlap_56, cudaconvert((y_ov, x_ov, rest54))) isa CUDACore.AliasPartition
+            k_ov56(y_ov, x_ov, rest54; threads=16)
+            @test all(==(2f0), Array(buf)[5:20])
+        end
 
         # above MAX_DISJOINT_LEAVES safely returns 0
         arrs_over = ntuple(_ -> CUDA.zeros(Float32, 32), CUDACore.MAX_DISJOINT_LEAVES + 1)
@@ -2783,6 +2909,32 @@ end
             ptx20 = String(take!(io20))
             @test count_nc(ptx20) == 1
             @test count_plain(ptx20) == 1
+
+            # large kernel with AliasPartition (L = 20 with duplicate non-table leaves):
+            # table class stays selectively invariant, while aliasing the table with an
+            # unmarked leaf disables invariant load on that class
+            darrs20_dup = (cudaconvert(arrs20[1]), cudaconvert(arrs20[2]), cudaconvert(arrs20[2]),
+                           ntuple(j -> cudaconvert(arrs20[j + 3]), 16)...,
+                           AliasReadOnlyTable(cudaconvert(arrs20[20])))
+            key20_dup = CUDACore.alias_key(big20_selective, (darrs20_dup,))
+            @test key20_dup isa CUDACore.AliasPartition
+            job20_dup = CUDACore.GPUCompiler.CompilerJob(src20, CUDACore.compiler_config(device(); alias_key=key20_dup))
+            @test CUDACore.GPUCompiler.kernel_argument_invariant_loads(job20_dup) == [19]
+            io20_dup = IOBuffer()
+            CUDA.code_ptx(io20_dup, big20_selective, Tuple{typeof(darrs20_dup)}; kernel=true, alias_key=key20_dup)
+            ptx20_dup = String(take!(io20_dup))
+            @test count_nc(ptx20_dup) == 1
+            @test count_plain(ptx20_dup) == 1
+
+            darrs20_mix = (ntuple(j -> cudaconvert(arrs20[j]), 19)...,
+                           AliasReadOnlyTable(cudaconvert(arrs20[2])))
+            key20_mix = CUDACore.alias_key(big20_selective, (darrs20_mix,))
+            @test key20_mix isa CUDACore.AliasPartition
+            job20_mix = CUDACore.GPUCompiler.CompilerJob(src20, CUDACore.compiler_config(device(); alias_key=key20_mix))
+            @test CUDACore.GPUCompiler.kernel_argument_invariant_loads(job20_mix) === false
+            io20_mix = IOBuffer()
+            CUDA.code_ptx(io20_mix, big20_selective, Tuple{typeof(darrs20_mix)}; kernel=true, alias_key=key20_mix)
+            @test count_nc(String(take!(io20_mix))) == 0
         end
     end
 end
