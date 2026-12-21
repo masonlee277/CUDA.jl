@@ -30,10 +30,19 @@ end
 
 function EnzymeCore.compiler_job_from_backend(backend::CUDABackend, @nospecialize(F::Type), @nospecialize(TT::Type))
     mi = GPUCompiler.methodinstance(F, TT)
-    return GPUCompiler.CompilerJob(mi, CUDACore.compiler_config(CUDACore.device();
-                                                               fastmath=backend.fastmath,
-                                                               rdc=backend.rdc,
-                                                               maxregs=backend.maxregs))
+    config = if backend.codegen === nothing
+        CUDACore.compiler_config(CUDACore.device();
+                                 fastmath=backend.fastmath,
+                                 rdc=backend.rdc,
+                                 maxregs=backend.maxregs)
+    else
+        CUDACore.compiler_config(CUDACore.device();
+                                 fastmath=backend.fastmath,
+                                 rdc=backend.rdc,
+                                 maxregs=backend.maxregs,
+                                 codegen=backend.codegen)
+    end
+    return GPUCompiler.CompilerJob(mi, config)
 end
 
 function metaf(config, fn, args::Vararg{Any, N}) where N

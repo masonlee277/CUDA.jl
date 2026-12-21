@@ -19,9 +19,9 @@ const default_ptxas_flags = let str = Preferences.@load_preference("ptxas_flags"
     Tuple(Base.shell_split(str))::Tuple{Vararg{String}}
 end
 
-const ALIAS_PARTITION_WORDS = 16
+const ALIAS_PARTITION_WORDS = 32
 
-# equivalence-class partition for >16 (up to 8*ALIAS_PARTITION_WORDS) array leaves,
+# equivalence-class partition for >16 (up to 8*ALIAS_PARTITION_WORDS = 256) array leaves,
 # storing each leaf's 1-based class id in one byte (8 leaves per UInt64 word)
 struct AliasPartition
     words::NTuple{ALIAS_PARTITION_WORDS,UInt64}
@@ -41,6 +41,11 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_key::AliasKey = UInt64(0)
     # whether to mark loads from arrays the kernel doesn't write to as invariant
     alias_invariant::Bool = false
+    # bitmask of alias classes certified >= 32B base+pitch aligned for write-only streaming stores
+    # (`typemax(UInt64)` = all write-only classes certified; `0` = disabled)
+    alias_streaming_mask::UInt64 = 0
+    # whether to emit `ld.global[.nc].L2::256B` on unit-stride read-only loads (`sm_90+`)
+    alias_l2_256b::Bool = false
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -50,9 +55,32 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.ptxas_flags, h)
     h = hash(params.alias_key, h)
     h = hash(params.alias_invariant, h)
+    h = hash(params.alias_streaming_mask, h)
+    h = hash(params.alias_l2_256b, h)
 
     return h
 end
+
+# Configurable defaults & optional per-kernel compiler policy hook
+const DEFAULT_FTZ             = Ref{Union{Nothing,Bool}}(nothing)
+const DEFAULT_PREC_DIV        = Ref{Union{Nothing,Int}}(nothing)
+const DEFAULT_PREC_SQRT       = Ref{Union{Nothing,Bool}}(nothing)
+const DEFAULT_LSR             = Ref{Bool}(true)
+const DEFAULT_SHARED_RECIP    = Ref{Symbol}(:none)
+const DEFAULT_INLINE_HELPERS  = Ref{Bool}(true)
+const DEFAULT_TARGET_AWARE_TM = Ref{Bool}(true)
+const DEFAULT_LLVMGPU_MID_O3  = Ref{Bool}(true)
+
+"""
+    CUDACore.KERNEL_POLICY_HOOK
+
+Optional per-kernel compiler policy callback `(source::Core.MethodInstance, kw::NamedTuple) -> NamedTuple`
+invoked before constructing `CUDACompilerConfig` in `cufunction_link`, `compile_call_ptx`, and
+`compile_ka_ptx`. Defaults to `nothing` (no policy override). Downstream packages may install a
+policy callback here to select per-kernel compiler options (e.g. `codegen`, `lsr`, `maxregs`,
+`prec_div`, `ftz`, `shared_recip`) without coupling model-specific names into `CUDA.jl`.
+"""
+const KERNEL_POLICY_HOOK      = Ref{Any}(nothing)
 
 const CUDACompilerConfig = CompilerConfig{PTXCompilerTarget, CUDACompilerParams}
 const AnyCUDAJob = CompilerJob{PTXCompilerTarget, <:AbstractCUDACompilerParams}
@@ -211,9 +239,10 @@ function GPUCompiler.mcgen(@nospecialize(job::AnyCUDAJob), mod::LLVM.Module, for
     # e.g. when we had to clamp the target down for LLVM compatibility.
     sm_param = job.config.params.sm
     ptx_param = job.config.params.ptx
-    needs_rewrite = job.config.target.ptx != ptx_param ||
+    needs_rewrite = job.config.target.backend !== :nvvm && (
+                    job.config.target.ptx != ptx_param ||
                     job.config.target.cap != base_version(sm_param) ||
-                    job.config.target.feature_set !== sm_param.feature_set
+                    job.config.target.feature_set !== sm_param.feature_set)
     if needs_rewrite
         asm = rewrite_ptx_header(asm, ptx_param, sm_param)
     end
@@ -308,9 +337,9 @@ function select_llvm_sm(llvm_sms, ptxas_sm)
     return argmax(base_version, candidates)
 end
 
-# the code generator turning LLVM IR into PTX: LLVM's NVPTX back-end, or NVIDIA's libNVVM
+# the code generator turning LLVM IR into PTX: LLVM's NVPTX back-end, NVIDIA's libNVVM, or LLVMGPU
 const default_codegen = let str = Preferences.@load_preference("codegen", "nvptx")
-    str in ("nvptx", "nvvm") || error("unknown codegen preference: $str")
+    str in ("nvptx", "nvvm", "llvmgpu") || error("unknown codegen preference: $str")
     Symbol(str)
 end
 
@@ -321,9 +350,20 @@ end
                                          ptxas_flags=default_ptxas_flags,
                                          alias_key::Union{Integer,AliasPartition}=UInt64(0),
                                          alias_invariant::Bool=false,
+                                         alias_streaming_mask::Integer=UInt64(0),
+                                         alias_l2_256b::Bool=false,
+                                         fastmath::Union{Nothing,Bool}=nothing,
+                                         ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
+                                         prec_div::Union{Nothing,Int}=DEFAULT_PREC_DIV[],
+                                         prec_sqrt::Union{Nothing,Bool}=DEFAULT_PREC_SQRT[],
+                                         lsr::Bool=DEFAULT_LSR[],
+                                         shared_recip::Symbol=DEFAULT_SHARED_RECIP[],
+                                         inline_helpers::Bool=DEFAULT_INLINE_HELPERS[],
+                                         target_aware_tm::Bool=DEFAULT_TARGET_AWARE_TM[],
+                                         llvmgpu_mid_o3::Bool=DEFAULT_LLVMGPU_MID_O3[],
                                          kernel_param_budget=nothing, kwargs...)
-    codegen in (:nvptx, :nvvm) ||
-        throw(ArgumentError("`codegen` must be one of :nvptx, :nvvm; got $(repr(codegen))"))
+    codegen in (:nvptx, :nvvm, :llvmgpu) ||
+        throw(ArgumentError("`codegen` must be one of :nvptx, :nvvm, :llvmgpu; got $(repr(codegen))"))
 
     # `cap=` is the deprecated old name for `arch=` (matches nvcc/ptxas `-arch`).
     if cap !== nothing
@@ -389,13 +429,31 @@ end
     sm = base_version(ptxas_sm)
     system_atomics = !(Sys.iswindows() && sm < v"7.0") && !(is_tegra() && sm < v"7.2")
 
-    # create GPUCompiler objects
-    target = PTXCompilerTarget(; cap=base_version(llvm_sm), ptx=llvm_ptx,
-                                 feature_set=llvm_sm.feature_set, backend=codegen,
-                                 system_atomics, debuginfo=true, kwargs...)
+    resolved_fastmath = fastmath === nothing ? (Base.JLOptions().fast_math == 1) : fastmath
+    resolved_ftz = ftz === nothing ? resolved_fastmath : ftz
+    resolved_prec_div = prec_div === nothing ? (resolved_fastmath ? 0 : 2) : prec_div
+    resolved_prec_sqrt = prec_sqrt === nothing ? !resolved_fastmath : prec_sqrt
+
+    # create GPUCompiler objects (conditionally pass decoupled FP32 / middle-end fields
+    # when supported by the loaded GPUCompiler's PTXCompilerTarget)
+    target_kw = (; cap=base_version(llvm_sm), ptx=llvm_ptx,
+                   feature_set=llvm_sm.feature_set, backend=codegen,
+                   fastmath=resolved_fastmath,
+                   system_atomics, debuginfo=true)
+    hasfield(PTXCompilerTarget, :ftz)             && (target_kw = merge(target_kw, (; ftz=resolved_ftz)))
+    hasfield(PTXCompilerTarget, :prec_div)        && (target_kw = merge(target_kw, (; prec_div=resolved_prec_div)))
+    hasfield(PTXCompilerTarget, :prec_sqrt)       && (target_kw = merge(target_kw, (; prec_sqrt=resolved_prec_sqrt)))
+    hasfield(PTXCompilerTarget, :lsr)             && (target_kw = merge(target_kw, (; lsr)))
+    hasfield(PTXCompilerTarget, :shared_recip)    && (target_kw = merge(target_kw, (; shared_recip)))
+    hasfield(PTXCompilerTarget, :inline_helpers)  && (target_kw = merge(target_kw, (; inline_helpers)))
+    hasfield(PTXCompilerTarget, :target_aware_tm) && (target_kw = merge(target_kw, (; target_aware_tm)))
+    hasfield(PTXCompilerTarget, :llvmgpu_mid_o3)  && (target_kw = merge(target_kw, (; llvmgpu_mid_o3)))
+    target = PTXCompilerTarget(; target_kw..., kwargs...)
     ptxas_flags = ptxas_flags_tuple(ptxas_flags)
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
-                                  alias_key=normalize_alias_key(alias_key), alias_invariant)
+                                  alias_key=normalize_alias_key(alias_key), alias_invariant,
+                                  alias_streaming_mask=UInt64(alias_streaming_mask),
+                                  alias_l2_256b)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
@@ -502,7 +560,26 @@ function emit_ptx(@nospecialize(job::CompilerJob))
                          "__nvvm_reflect" #= TODO: should have been optimized away =#]
         needs_cudadevrt = !isempty(setdiff(map(f -> f.name, undefined_fs), intrinsic_fns))
 
-        PTXResult((asm, meta.entry.name, meta.relocations, meta.exception_sites,
+        # Post-opt relocation scan: libNVVM 2.0 and LLVM `default<O3>` aggressively
+        # DCE unreachable throw paths and their `.weak .global` relocation symbols; prune
+        # dead records against delimited symbol tokens in emitted PTX `.global`/`.const`
+        # declarations so `cuModuleGetGlobal` never fails (and avoid prefix false matches).
+        relocs = meta.relocations
+        if !isempty(relocs)
+            ptx_globals = Set{String}()
+            for line in eachline(IOBuffer(asm))
+                occursin(".global", line) || occursin(".const", line) || continue
+                for m in eachmatch(r"[^\s,;=\[\](){}<>+]+", line)
+                    push!(ptx_globals, m.match)
+                end
+            end
+            live_records = filter(rec -> rec.name in ptx_globals, relocs.records)
+            if length(live_records) != length(relocs.records)
+                relocs = GPUCompiler.Relocations(live_records)
+            end
+        end
+
+        PTXResult((asm, meta.entry.name, relocs, meta.exception_sites,
                    meta.param_spill, needs_cudadevrt))
     end
     try

@@ -66,19 +66,38 @@ export unsafe_cached_load
     end
 end
 
-@device_function ldg_bits(::Val{4}, addr::UInt64) = Base.llvmcall(
-    """%v = call i32 asm "ld.global.nc.b32 \$0, [\$1];", "=r,l"(i64 %0)
-       ret i32 %v""", UInt32, Tuple{UInt64}, addr)
-@device_function ldg_bits(::Val{8}, addr::UInt64) = Base.llvmcall(
-    """%v = call i64 asm "ld.global.nc.b64 \$0, [\$1];", "=l,l"(i64 %0)
-       ret i64 %v""", UInt64, Tuple{UInt64}, addr)
-@device_function ldg_bits(::Val{16}, addr::UInt64) = Base.llvmcall(
-    """%v = call { i64, i64 } asm "ld.global.nc.v2.b64 {\$0, \$1}, [\$2];", "=l,=l,l"(i64 %0)
-       %a = extractvalue { i64, i64 } %v, 0
-       %b = extractvalue { i64, i64 } %v, 1
-       %r0 = insertelement <2 x i64> poison, i64 %a, i32 0
-       %r = insertelement <2 x i64> %r0, i64 %b, i32 1
-       ret <2 x i64> %r""", NTuple{2,VecElement{UInt64}}, Tuple{UInt64}, addr)
+# Mark all inline PTX `ld.global.nc` helpers `nounwind memory(read)` so
+# `ArgumentAliasScopesPass` (`may_write`) never treats them as mutating argument memory.
+@device_function ldg_bits(::Val{4}, addr::UInt64) = Base.llvmcall(("""
+    define i32 @entry(i64 %0) #0 {
+        %v = call i32 asm "ld.global.nc.b32 \$0, [\$1];", "=r,l"(i64 %0) #1
+        ret i32 %v
+    }
+    attributes #0 = { alwaysinline nounwind }
+    attributes #1 = { nounwind memory(read) }
+""", "entry"), UInt32, Tuple{UInt64}, addr)
+
+@device_function ldg_bits(::Val{8}, addr::UInt64) = Base.llvmcall(("""
+    define i64 @entry(i64 %0) #0 {
+        %v = call i64 asm "ld.global.nc.b64 \$0, [\$1];", "=l,l"(i64 %0) #1
+        ret i64 %v
+    }
+    attributes #0 = { alwaysinline nounwind }
+    attributes #1 = { nounwind memory(read) }
+""", "entry"), UInt64, Tuple{UInt64}, addr)
+
+@device_function ldg_bits(::Val{16}, addr::UInt64) = Base.llvmcall(("""
+    define <2 x i64> @entry(i64 %0) #0 {
+        %v = call { i64, i64 } asm "ld.global.nc.v2.b64 {\$0, \$1}, [\$2];", "=l,=l,l"(i64 %0) #1
+        %a = extractvalue { i64, i64 } %v, 0
+        %b = extractvalue { i64, i64 } %v, 1
+        %r0 = insertelement <2 x i64> poison, i64 %a, i32 0
+        %r = insertelement <2 x i64> %r0, i64 %b, i32 1
+        ret <2 x i64> %r
+    }
+    attributes #0 = { alwaysinline nounwind }
+    attributes #1 = { nounwind memory(read) }
+""", "entry"), NTuple{2,VecElement{UInt64}}, Tuple{UInt64}, addr)
 
 # NOTE: fall back to normal unsafe_load for unsupported types
 unsafe_cached_load(p::LLVMPtr, i::Integer=1, align::Val=Val(1)) =

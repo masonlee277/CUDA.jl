@@ -27,21 +27,28 @@ struct CUDABackend <: KI.Backend
     fastmath::Bool
     rdc::Bool
     maxregs::Union{Nothing,Int}
+    codegen::Union{Nothing,Symbol}
 
     function CUDABackend(prefer_blocks::Bool, always_inline::Bool, fastmath::Bool,
-                         rdc::Bool, maxregs::Union{Nothing,Integer})
+                         rdc::Bool, maxregs::Union{Nothing,Integer},
+                         codegen::Union{Nothing,Symbol}=nothing)
         if maxregs !== nothing
             (!(maxregs isa Bool) && maxregs > 0) ||
                 throw(ArgumentError("`maxregs` must be `nothing` or a positive integer, got $(repr(maxregs))"))
             maxregs = Int(maxregs)
         end
-        return new(prefer_blocks, always_inline, fastmath, rdc, maxregs)
+        if codegen !== nothing
+            codegen in (:nvptx, :nvvm, :llvmgpu) ||
+                throw(ArgumentError("`codegen` must be `nothing`, `:nvptx`, `:nvvm`, or `:llvmgpu`; got $(repr(codegen))"))
+        end
+        return new(prefer_blocks, always_inline, fastmath, rdc, maxregs, codegen)
     end
 end
 
 CUDABackend(; prefer_blocks=false, always_inline=false,
-              fastmath=Base.JLOptions().fast_math == 1, rdc=false, maxregs=nothing) =
-    CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs)
+              fastmath=Base.JLOptions().fast_math == 1, rdc=false,
+              maxregs=nothing, codegen=nothing) =
+    CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs, codegen)
 CUDABackend(prefer_blocks, always_inline) = CUDABackend(; prefer_blocks, always_inline)
 CUDABackend(prefer_blocks, always_inline, fastmath) =
     CUDABackend(; prefer_blocks, always_inline, fastmath)
@@ -133,19 +140,162 @@ struct CompiledKernel{K,F}
     f::F
 end
 
-function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=nothing, kwargs...) where {F,TT}
-    cf = cudaconvert(f)
+@inline function _cuda_cufunction_as(backend::CUDABackend, cf::CF,
+                                     @nospecialize(compiled_tt::Type), tt::TT,
+                                     alias_key::CUDACore.AliasKey;
+                                     alias_streaming_mask::UInt64=UInt64(0),
+                                     name=nothing, kwargs...) where {CF,TT}
     alias_invariant = CUDACore.ARGUMENT_INVARIANT_LOADS[]
-    alias_key = CUDACore.default_alias_key(typeof(cf), tt)
+    alias_l2_256b = CUDACore.ARGUMENT_L2_256B_LOADS[]
     maxregs = backend.maxregs
-    kernel = if maxregs === nothing
-        cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
-                   alias_invariant, alias_key, kwargs...)
+    codegen = backend.codegen
+    if maxregs === nothing && codegen === nothing
+        return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
+                                      backend.fastmath, backend.rdc,
+                                      alias_invariant, alias_key, alias_streaming_mask,
+                                      alias_l2_256b, kwargs...)
+    elseif maxregs !== nothing && codegen === nothing
+        return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
+                                      backend.fastmath, backend.rdc,
+                                      maxregs, alias_invariant, alias_key,
+                                      alias_streaming_mask, alias_l2_256b, kwargs...)
+    elseif maxregs === nothing && codegen !== nothing
+        return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
+                                      backend.fastmath, backend.rdc,
+                                      codegen, alias_invariant, alias_key,
+                                      alias_streaming_mask, alias_l2_256b, kwargs...)
     else
-        cufunction(cf, tt; name, backend.always_inline, backend.fastmath, backend.rdc,
-                   maxregs, alias_invariant, alias_key, kwargs...)
+        return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
+                                      backend.fastmath, backend.rdc,
+                                      maxregs, codegen, alias_invariant, alias_key,
+                                      alias_streaming_mask, alias_l2_256b, kwargs...)
     end
-    KI.Kernel(backend, CompiledKernel(kernel, f))
+end
+
+function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=nothing, kwargs...) where {F,TT}
+    if isdefined(KA, :kernel_function_as)
+        return KA.kernel_function_as(backend, f, tt, tt; name, kwargs...)
+    end
+    cf = cudaconvert(f)
+    ak = CUDACore.default_alias_key(typeof(cf), tt)
+    kernel = _cuda_cufunction_as(backend, cf, tt, tt, ak; name, kwargs...)
+    return KI.Kernel(backend, CompiledKernel(kernel, f))
+end
+
+# Enable exact-multiple bounds-check elimination (`NoDynamicCheck`) on CUDA grids (e.g. 512, 768, 1024)
+if isdefined(KA, :skip_bounds_check)
+    KA.skip_bounds_check(::CUDABackend) = true
+end
+if isdefined(KA, :expected_workgroupsize)
+    KA.expected_workgroupsize(::CUDABackend, nitems) = min(256, Int(nitems))
+end
+if isdefined(KA, :kernel_function_as)
+    Base.@nospecializeinfer function KA.kernel_function_as(backend::CUDABackend, f::F,
+                                                           @nospecialize(compiled_tt::Type), tt::TT;
+                                                           name=nothing, kwargs...) where {F,TT}
+        cf = cudaconvert(f)
+        ak = CUDACore.default_alias_key(typeof(cf), tt)
+        kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, ak; name, kwargs...)
+        return KI.Kernel(backend, CompiledKernel(kernel, f))
+    end
+end
+
+# Single-pass argument conversion & `launch_converted` fast path:
+# Eliminates triple-`cudaconvert` and zero-allocates `Managed` tracking via CUDACore's task pool.
+@inline @generated function _convert_tuple_with_managed(args::A, managed::Vector{CUDACore.Managed}) where {A<:Tuple}
+    n = fieldcount(A)
+    exprs = [:(cudaconvert(args[$i], managed)) for i in 1:n]
+    return :(($(exprs...),))
+end
+
+if isdefined(KA, :supports_launch_converted)
+    KA.supports_launch_converted(::CUDABackend) = true
+
+    @inline function KA.convert_arguments_once(::CUDABackend, args::Tuple)
+        tls, managed = CUDACore.take_managed_buffer!()
+        converted = _convert_tuple_with_managed(args, managed)
+        return converted, (tls, managed)
+    end
+
+    @inline function KA.convert_arg_with_state(::CUDABackend, arg, state)
+        _, managed = state
+        return cudaconvert(arg, managed)
+    end
+
+    @inline function KA.release_converted_state(::CUDABackend, state)
+        tls, managed = state
+        CUDACore.recycle_managed_buffer!(tls, managed)
+        return nothing
+    end
+
+    Base.@nospecializeinfer function KA.kernel_function_converted(backend::CUDABackend, f::F,
+                                                                  @nospecialize(compiled_tt::Type), tt::TT,
+                                                                  converted_ctx, constified_args::Tuple;
+                                                                  name=nothing, kwargs...) where {F,TT}
+        cf = cudaconvert(f)
+        # Compute exact launch-time alias_key & 32B pitch-aligned streaming mask on converted args
+        all_args = (converted_ctx, constified_args...)
+        akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
+        kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, akw.alias_key;
+                                     alias_streaming_mask=akw.alias_streaming_mask, name, kwargs...)
+        return KI.Kernel(backend, CompiledKernel(kernel, f))
+    end
+
+    @inline function KA.launch_converted_kernel(::CUDABackend, obj::KI.Kernel{CUDABackend},
+                                                groups::Dims{3}, items::Dims{3},
+                                                converted_all::Tuple, orig_args::Tuple, state)
+        _, managed = state
+        f = obj.kern.f
+        k = obj.kern.kernel
+        GC.@preserve f orig_args begin
+            CUDACore.managed_kernel_launch(CUDACore.LLVMBackend(), k, converted_all, managed;
+                                           threads=items, blocks=groups)
+        end
+        return nothing
+    end
+end
+
+"""
+    compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
+                   ndrange=nothing, workgroupsize=nothing, coarsen_x=Val(1), kwargs...)
+
+Offline-safe KA compilation entry point executing the exact `KA.launch_setup` +
+`KA.without_bounds_check` + `CUDACore._aliasing_compile_kwargs` + `KERNEL_POLICY_HOOK` +
+`CUDACore.emit_ptx` pipeline.
+"""
+function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
+                        ndrange=nothing, workgroupsize=nothing,
+                        coarsen_x::Val{C}=Val(1), kwargs...) where {C}
+    backend = obj.backend
+    _, ndr, wg, iterspace = KA.launch_setup(KA.sizes_only(obj), ndrange, workgroupsize, coarsen_x)
+    launch = KA.NDLaunch{Int32, C}()
+    ctx_dyn = KA.mkcontext(obj, ndr, iterspace, launch)
+    mask = obj.f(KA.ConstArgs(), converted_args...)
+    constified = KA.apply_constargs(mask, converted_args)
+    all_args = (ctx_dyn, constified...)
+    tt_dyn = CUDACore.argument_types(all_args)
+    range = something(ndr, KA.static_ndrange(obj))
+    exact = KA.skip_bounds_check(backend) &&
+            KA.bounded(range, iterspace) &&
+            KA.covers(range, size(KA.workitems(iterspace)), coarsen_x)
+    compiled_tt = exact ? KA.without_bounds_check(tt_dyn) : tt_dyn
+    cf = cudaconvert(obj.f)
+    akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
+    source = CUDACore.methodinstance(typeof(cf), compiled_tt)
+    bk_kw = (; always_inline=backend.always_inline, fastmath=backend.fastmath, rdc=backend.rdc,
+               maxthreads=length(KA.workitems(iterspace)))
+    raw_kw = merge(bk_kw, akw, values(kwargs))
+    if backend.maxregs !== nothing && !haskey(values(kwargs), :maxregs)
+        raw_kw = merge(raw_kw, (; maxregs=backend.maxregs))
+    end
+    if backend.codegen !== nothing && !haskey(values(kwargs), :codegen)
+        raw_kw = merge(raw_kw, (; codegen=backend.codegen))
+    end
+    policy = CUDACore.KERNEL_POLICY_HOOK[]
+    eff_kw = policy === nothing ? raw_kw : policy(source, raw_kw)
+    config = CUDACore._compiler_config(nothing; eff_kw...)
+    job = CUDACore.CompilerJob(source, config)
+    return CUDACore.emit_ptx(job), job
 end
 
 # passes the arguments on as a tuple, like calling the `HostKernel` does
@@ -408,6 +558,12 @@ function KA.compiler_options(obj::KA.Kernel{CUDABackend})
 end
 
 Adapt.adapt_storage(to::KA.ConstAdaptor, a::CuDeviceArray) = Base.Experimental.Const(a)
+function Adapt.adapt_storage(::KA.ConstAdaptor, a::AbstractArray{T,N}) where {T,N}
+    if CUDACore.alias_pointer_offset(typeof(a)) !== nothing
+        return CUDACore.ConstDeviceArray{T,N,CUDACore.AS.Global,typeof(a)}(a)
+    end
+    return a
+end
 
 ## precompilation
 
@@ -440,7 +596,8 @@ PrecompileTools.@compile_workload try
     # `cufunction` calls this from a closure that inference does not follow.
     precompile(Tuple{typeof(Core.kwcall),
                      @NamedTuple{name::Nothing, always_inline::Bool, fastmath::Bool, rdc::Bool,
-                                 alias_invariant::Bool, alias_key::UInt64},
+                                 alias_invariant::Bool, alias_key::UInt64,
+                                 alias_streaming_mask::UInt64, alias_l2_256b::Bool},
                      typeof(CUDACore.cufunction_link), Core.MethodInstance})
     K = KI.Kernel{CUDABackend, CUDACore.CUDAKernels.CompiledKernel{CUDACore.HostKernel{F, tt}, F}}
     precompile(Tuple{typeof(KI.launch), K, Dims{3}, Dims{3}, Tuple{typeof(ctx), Arr, KA.ConstArg{Arr}}})

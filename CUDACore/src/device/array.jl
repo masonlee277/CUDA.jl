@@ -251,7 +251,7 @@ end
 
 ## const indexing
 
-@public Const
+@public Const, ConstDeviceArray
 
 """
     Const(A::CuDeviceArray)
@@ -272,6 +272,25 @@ Base.Experimental.Const(A::CuDeviceArray) = Const(A)
 Base.IndexStyle(::Type{<:Const}) = IndexLinear()
 Base.size(C::Const) = size(C.a)
 Base.@propagate_inbounds Base.getindex(A::Const, i1::Integer) = const_arrayref(A.a, i1)
+
+"""
+    ConstDeviceArray{T,N,AS,A}
+
+Generic read-only wrapper for custom global device arrays (such as Oceananigans'
+`StaticDeviceArray` or `PaddedStaticDeviceArray`) that opt into `CUDACore.alias_pointer_offset`.
+Routes reads through `unsafe_cached_load` (`ld.global.nc`) and propagates `alias_invariant`.
+"""
+struct ConstDeviceArray{T,N,AS,A<:AbstractArray{T,N}} <: DenseArray{T,N}
+    a::A
+end
+Base.IndexStyle(::Type{ConstDeviceArray{T,N,AS,A}}) where {T,N,AS,A} = IndexStyle(A)
+Base.size(C::ConstDeviceArray) = size(C.a)
+Base.axes(C::ConstDeviceArray) = axes(C.a)
+Base.pointer(C::ConstDeviceArray) = pointer(C.a)
+Base.@propagate_inbounds Base.getindex(C::ConstDeviceArray{T}, i1::Integer) where {T} =
+    unsafe_cached_load(pointer(C.a), i1, Val(aligned_sizeof(T)))
+Base.@propagate_inbounds Base.getindex(C::ConstDeviceArray{T,N}, I::Vararg{Integer,N}) where {T,N} =
+    unsafe_cached_load(pointer(C.a), Base._to_linear_index(C.a, I...), Val(aligned_sizeof(T)))
 
 # deprecated
 Base.@propagate_inbounds ldg(A::CuDeviceArray, i1::Integer) = const_arrayref(A, i1)

@@ -5,6 +5,17 @@
 # which GPUCompiler turns into scoped `noalias` metadata on the accesses the kernel makes
 # through them. The classes are encoded in an `alias_key` that is part of the compiler
 # params, so kernels are compiled once for every aliasing pattern they are launched with.
+#
+# Key encoding (5 mutually disjoint representations):
+#   - `UInt64(0)`: no aliasing information (all leaves in one class, or < 2 leaves)
+#   - 2 <= L <= 16 (`MAX_ALIAS_LEAVES`): 4-bit class ids in `UInt64` (low nibble `0x0`)
+#   - 17 <= L <= 256 (`MAX_DISJOINT_LEAVES`): `ALL_DISJOINT_KEY` (`typemax(UInt64)`,
+#     low nibble `0xf`) when pairwise disjoint, or zero-alloc `AliasPartition`
+#     (`NTuple{32, UInt64}`, 1 byte per leaf, 1-based class id `1..255`) when partially
+#     aliased (Wave 4J sound duplicate-pointer partitioning raised to 256 leaves)
+#   - L > 256 (when `MAX_DISJOINT_LEAVES_LIMIT[] > MAX_DISJOINT_LEAVES`): dynamic
+#     side-table fallback keyed by `LARGE_ALIAS_KEY_TAG` (low nibble `0x1`) or
+#     `ALL_DISJOINT_KEY` when pairwise disjoint.
 
 """
     CUDACore.ARGUMENT_ALIASING
@@ -21,17 +32,46 @@ through the non-coherent cache (`ld.global.nc`).
 """
 const ARGUMENT_INVARIANT_LOADS = Ref(false)
 
+"""
+    CUDACore.ARGUMENT_STREAMING_STORES
+
+Whether kernels on `sm_80+` emit streaming write-only stores (`STG.E.NA desc[UR4]`) on
+proven write-only, 32B-aligned-pitch array arguments.
+"""
+const ARGUMENT_STREAMING_STORES = Ref(false)
+
+"""
+    CUDACore.ARGUMENT_L2_256B_LOADS
+
+Whether kernels on `sm_90+` emit `ld.global[.nc].L2::256B` (`LDG.E.LTC256B`) on proven
+read-only, unit-stride (`tid.x`) array loads.
+"""
+const ARGUMENT_L2_256B_LOADS = Ref(false)
+
+# Alignment check for streaming stores: base pointer AND leading row pitch must be 32B-aligned
+# (prevents unaligned H=5 sector-eviction regressions such as Nx+2H = 138/778/1034).
+@inline function alias_streaming_aligned(a::CuDeviceArray{T,N}) where {T,N}
+    (UInt(a.ptr) & UInt(31)) == 0 || return false
+    N == 1 && return true
+    row_bytes = size(a, 1) * aligned_sizeof(T)
+    return (row_bytes & 31) == 0
+end
+@inline alias_streaming_aligned(a::ConstDeviceArray) = alias_streaming_aligned(a.a)
+@inline alias_streaming_aligned(::Any) = false
+
 # byte offset of the global-memory pointer in a leaf device-array type `T`, or `nothing`
 # if `T` is not a leaf. custom device-array types can extend this together with
 # `alias_extent` to participate in argument alias specialization.
 @inline alias_pointer_offset(::Type) = nothing
 @inline alias_pointer_offset(::Type{<:CuDeviceArray{<:Any,<:Any,AS.Global}}) = 0
+@inline alias_pointer_offset(::Type{ConstDeviceArray{T,N,AS.Global,A}}) where {T,N,A} = alias_pointer_offset(A)
 
 # whether loads from a leaf device-array type (or any leaf nested inside a wrapper type)
 # may be marked `!invariant.load` (`ld.global.nc`) when the kernel does not write to its
 # alias class.
 @inline alias_invariant(::Type) = false
 @inline alias_invariant(::Type{<:Const{<:Any,<:Any,AS.Global}}) = true
+@inline alias_invariant(::Type{<:ConstDeviceArray{<:Any,<:Any,AS.Global}}) = true
 
 # the device arrays in the global address space that are reachable through the fields of
 # an argument of type `T`: their argument index, pointer byte offset, and invariant flag.
@@ -66,13 +106,36 @@ end
     nbytes = Base.isbitsunion(T) ? a.maxsize + a.len : a.len * aligned_sizeof(T)
     return start, start + UInt(nbytes)
 end
+@inline alias_extent(a::ConstDeviceArray) = alias_extent(a.a)
 
 const MAX_ALIAS_LEAVES = 16
 const MAX_DISJOINT_LEAVES = 8 * ALIAS_PARTITION_WORDS
+const MAX_DISJOINT_LEAVES_LIMIT = Ref(MAX_DISJOINT_LEAVES)
 
 # sentinel key indicating that every leaf is in its own disjoint class. cannot collide with
 # any `alias_partition` key because leaf 1 always gets class 0 (low nibble `0x0`).
 const ALL_DISJOINT_KEY = typemax(UInt64)
+
+# dynamic partition side-table fallback for kernels exceeding `MAX_DISJOINT_LEAVES` (256)
+# when `MAX_DISJOINT_LEAVES_LIMIT[] > MAX_DISJOINT_LEAVES`. Keys carry low nibble `0x1`,
+# strictly disjoint from `0x0` (L <= 16 packed keys) and `0xf` (`ALL_DISJOINT_KEY`).
+const LARGE_ALIAS_KEY_TAG = UInt64(0x1)
+const LARGE_ALIAS_PARTITIONS = Dict{UInt64, Vector{Int}}()
+const LARGE_ALIAS_LOCK = ReentrantLock()
+
+struct _AliasScratch
+    starts::Vector{UInt}
+    stops::Vector{UInt}
+    labels::Vector{Int}
+    seen::Vector{Int}
+    classes::Vector{Int}
+    flags::Vector{Bool}
+end
+_AliasScratch() = _AliasScratch(UInt[], UInt[], Int[], Int[], Int[], Bool[])
+
+@inline function _alias_scratch()
+    return get!(_AliasScratch, task_local_storage(), :CUDACore_alias_scratch)::_AliasScratch
+end
 
 @inline function alias_class(p::AliasPartition, j::Int)
     w = ((j - 1) >> 3) + 1
@@ -120,56 +183,99 @@ end
     return true
 end
 
-# partition `MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES` arrays into transitive overlap
-# equivalence classes numbered by first appearance, packed one byte per leaf in `AliasPartition`
+@inline function _bitset256_mask(L::Int)
+    if L <= 128
+        return typemax(UInt128) >> (128 - L), UInt128(0)
+    else
+        return typemax(UInt128), typemax(UInt128) >> (256 - L)
+    end
+end
+
+# partition `MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES` (up to 256) arrays into
+# transitive overlap equivalence classes numbered by first appearance, packed one byte
+# per leaf in `AliasPartition` with zero heap allocations.
 @noinline function alias_partition_large(starts::NTuple{L,UInt}, stops::NTuple{L,UInt}) where {L}
-    unassigned = typemax(UInt128) >> (128 - L)
+    un_lo, un_hi = _bitset256_mask(L)
     words = ntuple(_ -> UInt64(0), Val(ALIAS_PARTITION_WORDS))
     nclasses = 0
     @inbounds for seed in 1:L
-        bit_seed = UInt128(1) << (seed - 1)
-        (unassigned & bit_seed) == 0 && continue
-        unassigned &= ~bit_seed
+        if seed <= 128
+            b_lo = UInt128(1) << (seed - 1)
+            (un_lo & b_lo) == 0 && continue
+            un_lo &= ~b_lo
+            b_hi = UInt128(0)
+        else
+            b_hi = UInt128(1) << (seed - 129)
+            (un_hi & b_hi) == 0 && continue
+            un_hi &= ~b_hi
+            b_lo = UInt128(0)
+        end
         nclasses += 1
         c = UInt64(nclasses)
         # no leaf `< seed` can overlap `seed` (any such leaf would have absorbed `seed`)
         su, eu = starts[seed], stops[seed]
         overlap = false
-        if su < eu && unassigned != 0
+        if su < eu && (un_lo != 0 || un_hi != 0)
             for v in seed+1:L
                 sv, ev = starts[v], stops[v]
                 overlap |= (sv < ev) & (su < ev) & (sv < eu)
             end
         end
         if !overlap
-            w = ((seed - 1) >> 3) + 1
-            shift = ((seed - 1) & 7) << 3
-            words = Base.setindex(words, words[w] | (c << shift), w)
+            if nclasses <= 255
+                w = ((seed - 1) >> 3) + 1
+                shift = ((seed - 1) & 7) << 3
+                words = Base.setindex(words, words[w] | (c << shift), w)
+            end
             continue
         end
-        frontier = bit_seed
-        component = bit_seed
-        while frontier != 0
-            u = trailing_zeros(frontier) + 1
-            frontier &= frontier - UInt128(1)
+        fr_lo, fr_hi = b_lo, b_hi
+        cp_lo, cp_hi = b_lo, b_hi
+        while fr_lo != 0 || fr_hi != 0
+            if fr_lo != 0
+                u = trailing_zeros(fr_lo) + 1
+                fr_lo &= fr_lo - UInt128(1)
+            else
+                u = trailing_zeros(fr_hi) + 129
+                fr_hi &= fr_hi - UInt128(1)
+            end
             su, eu = starts[u], stops[u]
             su < eu || continue
-            scan = unassigned
-            while scan != 0
-                v = trailing_zeros(scan) + 1
-                bit_v = scan & -scan
-                scan &= scan - UInt128(1)
+            sc_lo = un_lo
+            while sc_lo != 0
+                v = trailing_zeros(sc_lo) + 1
+                bit_v = sc_lo & -sc_lo
+                sc_lo &= sc_lo - UInt128(1)
                 sv, ev = starts[v], stops[v]
                 if (sv < ev) & (su < ev) & (sv < eu)
-                    unassigned &= ~bit_v
-                    frontier |= bit_v
-                    component |= bit_v
+                    un_lo &= ~bit_v
+                    fr_lo |= bit_v
+                    cp_lo |= bit_v
+                end
+            end
+            sc_hi = un_hi
+            while sc_hi != 0
+                v = trailing_zeros(sc_hi) + 129
+                bit_v = sc_hi & -sc_hi
+                sc_hi &= sc_hi - UInt128(1)
+                sv, ev = starts[v], stops[v]
+                if (sv < ev) & (su < ev) & (sv < eu)
+                    un_hi &= ~bit_v
+                    fr_hi |= bit_v
+                    cp_hi |= bit_v
                 end
             end
         end
-        while component != 0
-            idx = trailing_zeros(component)
-            component &= component - UInt128(1)
+        while cp_lo != 0
+            idx = trailing_zeros(cp_lo)
+            cp_lo &= cp_lo - UInt128(1)
+            w = (idx >> 3) + 1
+            shift = (idx & 7) << 3
+            words = Base.setindex(words, words[w] | (c << shift), w)
+        end
+        while cp_hi != 0
+            idx = trailing_zeros(cp_hi) + 128
+            cp_hi &= cp_hi - UInt128(1)
             w = (idx >> 3) + 1
             shift = (idx & 7) << 3
             words = Base.setindex(words, words[w] | (c << shift), w)
@@ -178,6 +284,125 @@ end
     nclasses < 2 && return UInt64(0)
     nclasses == L && return ALL_DISJOINT_KEY
     return AliasPartition(words)
+end
+
+# Allocation-free extent walker for kernels exceeding `MAX_DISJOINT_LEAVES` (256)
+# when `MAX_DISJOINT_LEAVES_LIMIT[] > MAX_DISJOINT_LEAVES`.
+@inline function _push_alias_extents!(starts::Vector{UInt}, stops::Vector{UInt}, x::T, limit::Int) where {T}
+    if alias_pointer_offset(T) !== nothing
+        length(starts) >= limit && return false
+        s, e = alias_extent(x)
+        push!(starts, s)
+        push!(stops, e)
+        return true
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        return _push_field_alias_extents!(starts, stops, x, limit)
+    else
+        return true
+    end
+end
+
+@inline @generated function _push_field_alias_extents!(starts::Vector{UInt}, stops::Vector{UInt}, x::T, limit::Int) where {T}
+    n = fieldcount(T)
+    n == 0 && return :true
+    stmts = Expr[]
+    for i in 1:n
+        ft = fieldtype(T, i)
+        ft isa DataType && isconcretetype(ft) || continue
+        push!(stmts, :(_push_alias_extents!(starts, stops, getfield(x, $i), limit) || return false))
+    end
+    isempty(stmts) && return :true
+    quote
+        $(stmts...)
+        return true
+    end
+end
+
+function _large_alias_key(starts::Vector{UInt}, stops::Vector{UInt}, scratch::_AliasScratch)
+    L = length(starts)
+    L < 2 && return UInt64(0)
+    disjoint = true
+    @inbounds for i in 1:L-1
+        si, ei = starts[i], stops[i]
+        si < ei || continue
+        for j in i+1:L
+            sj, ej = starts[j], stops[j]
+            if (sj < ej) & (si < ej) & (sj < ei)
+                disjoint = false
+                break
+            end
+        end
+        disjoint || break
+    end
+    disjoint && return ALL_DISJOINT_KEY
+
+    labels = scratch.labels
+    seen = scratch.seen
+    classes = scratch.classes
+    resize!(labels, L)
+    resize!(seen, L)
+    resize!(classes, L)
+    @inbounds for i in 1:L
+        labels[i] = i
+        seen[i] = 0
+    end
+    @inbounds for i in 1:L-1
+        si, ei = starts[i], stops[i]
+        si < ei || continue
+        for j in i+1:L
+            sj, ej = starts[j], stops[j]
+            (sj < ej && si < ej && sj < ei) || continue
+            li, lj = labels[i], labels[j]
+            li == lj && continue
+            for k in 1:L
+                if labels[k] == lj
+                    labels[k] = li
+                end
+            end
+        end
+    end
+    nclasses = 0
+    @inbounds for i in 1:L
+        l = labels[i]
+        c = seen[l]
+        if c == 0
+            nclasses += 1
+            seen[l] = nclasses
+            c = nclasses
+        end
+        classes[i] = c
+    end
+    nclasses >= 2 || return UInt64(0)
+
+    h = hash(L, UInt(0x9e3779b97f4a7c15))
+    @inbounds for i in 1:L
+        h = hash(classes[i], h)
+    end
+    key = (UInt64(h) << 4) | LARGE_ALIAS_KEY_TAG
+    Base.@lock LARGE_ALIAS_LOCK begin
+        existing = get(LARGE_ALIAS_PARTITIONS, key, nothing)
+        if existing === nothing
+            LARGE_ALIAS_PARTITIONS[key] = copy(classes)
+        elseif existing != classes
+            while true
+                key = ((key >> 4) + UInt64(1)) << 4 | LARGE_ALIAS_KEY_TAG
+                ex2 = get(LARGE_ALIAS_PARTITIONS, key, nothing)
+                if ex2 === nothing
+                    LARGE_ALIAS_PARTITIONS[key] = copy(classes)
+                    break
+                elseif ex2 == classes
+                    break
+                end
+            end
+        end
+    end
+    return key
+end
+
+function _lookup_large_partition(key::UInt64)
+    Base.@lock LARGE_ALIAS_LOCK begin
+        return get(LARGE_ALIAS_PARTITIONS, key, nothing)
+    end
 end
 
 # collect `(starts, stops)` tuples of leaf extents across kernel arguments, or `nothing`
@@ -278,24 +503,36 @@ end
     alias_key(f, args::Tuple) -> AliasKey
 
 The aliasing pattern of the device arrays in converted kernel arguments: for up to
-`MAX_ALIAS_LEAVES` arrays, the class of each array packed in 4 bits in argument field
-order; for `MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES` arrays, `ALL_DISJOINT_KEY` when
-pairwise disjoint or an `AliasPartition` encoding the equivalence classes of overlapping
-arrays; or `UInt64(0)` for no information.
+`MAX_ALIAS_LEAVES` (16) arrays, the class of each array packed in 4 bits in argument field
+order; for `MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES` (256) arrays, `ALL_DISJOINT_KEY`
+when pairwise disjoint or an `AliasPartition` encoding the equivalence classes of
+overlapping arrays; for `> MAX_DISJOINT_LEAVES` arrays when `MAX_DISJOINT_LEAVES_LIMIT[]`
+is raised, a `LARGE_ALIAS_KEY_TAG` (`0x1`) side-table key or `ALL_DISJOINT_KEY`; or
+`UInt64(0)` for no information.
 """
 function alias_key(f::F, args::Tuple) where {F}
     ARGUMENT_ALIASING[] || return UInt64(0)
+    limit = MAX_DISJOINT_LEAVES_LIMIT[]
     ext = _cat_extents(_alias_extents(f), _field_alias_extents(args))
-    ext === nothing && return UInt64(0)
-    starts, stops = ext
-    L = length(starts)
-    if 2 <= L <= MAX_ALIAS_LEAVES
-        return alias_partition(starts, stops)
-    elseif MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES
-        return all_disjoint(starts, stops) ? ALL_DISJOINT_KEY : alias_partition_large(starts, stops)
-    else
-        return UInt64(0)
+    if ext !== nothing
+        starts, stops = ext
+        L = length(starts)
+        L > limit && return UInt64(0)
+        if 2 <= L <= MAX_ALIAS_LEAVES
+            return alias_partition(starts, stops)
+        elseif MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES
+            return all_disjoint(starts, stops) ? ALL_DISJOINT_KEY : alias_partition_large(starts, stops)
+        else
+            return UInt64(0)
+        end
     end
+    limit > MAX_DISJOINT_LEAVES || return UInt64(0)
+    scratch = _alias_scratch()
+    empty!(scratch.starts)
+    empty!(scratch.stops)
+    (_push_alias_extents!(scratch.starts, scratch.stops, f, limit) &&
+     _push_field_alias_extents!(scratch.starts, scratch.stops, args, limit)) || return UInt64(0)
+    return _large_alias_key(scratch.starts, scratch.stops, scratch)
 end
 
 # compile-time count of alias leaves in a type `T`, mirroring `_alias_extents` without
@@ -332,9 +569,11 @@ end
 
 # canonical `alias_key` when all `L` leaves are pairwise disjoint
 @inline function disjoint_alias_key(L::Int)
+    limit = MAX_DISJOINT_LEAVES_LIMIT[]
+    L > limit && return UInt64(0)
     if 2 <= L <= MAX_ALIAS_LEAVES
         return 0xfedcba9876543210 & (typemax(UInt64) >> (4 * (MAX_ALIAS_LEAVES - L)))
-    elseif MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES
+    elseif MAX_ALIAS_LEAVES < L <= limit
         return ALL_DISJOINT_KEY
     else
         return UInt64(0)
@@ -346,7 +585,7 @@ end
 
 Return the all-disjoint `alias_key` for a converted callable of type `F` and converted
 argument types `TT`, or `UInt64(0)` when argument aliasing is disabled or the leaf count
-is outside `2:MAX_DISJOINT_LEAVES`.
+is outside `2:MAX_DISJOINT_LEAVES_LIMIT[]`.
 """
 @inline function default_alias_key(::Type{F}, ::Type{TT}) where {F,TT<:Tuple}
     ARGUMENT_ALIASING[] || return UInt64(0)
@@ -365,6 +604,11 @@ function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::AnyCUDAJob
     elseif key isa AliasPartition
         return [(arg, offset, alias_class(key, j))
                 for (j, (arg, offset, _)) in enumerate(leaves)]
+    elseif (key & UInt64(0xf)) == LARGE_ALIAS_KEY_TAG
+        classes = _lookup_large_partition(key)
+        classes === nothing && return nothing
+        length(classes) == length(leaves) || return nothing
+        return [(arg, offset, classes[j]) for (j, (arg, offset, _)) in enumerate(leaves)]
     end
     return [(arg, offset, Int((key >> (4 * (j - 1))) & 0xf) + 1)
             for (j, (arg, offset, _)) in enumerate(leaves)]
@@ -380,6 +624,18 @@ function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::AnyCUDAJ
         return Int[j for (j, (_, _, inv)) in enumerate(leaves) if inv]
     end
     # only mark a class invariant when every leaf in the class opted in
+    if !(key isa AliasPartition) && (key & UInt64(0xf)) == LARGE_ALIAS_KEY_TAG
+        part = _lookup_large_partition(key)
+        part === nothing && return false
+        length(part) == length(leaves) || return false
+        class_inv = Dict{Int,Bool}()
+        for (j, (_, _, inv)) in enumerate(leaves)
+            c = part[j]
+            class_inv[c] = get(class_inv, c, true) & inv
+        end
+        classes = Int[c for (c, inv) in class_inv if inv]
+        return isempty(classes) ? false : sort!(classes)
+    end
     class_inv = Dict{Int,Bool}()
     for (j, (_, _, inv)) in enumerate(leaves)
         c = key isa AliasPartition ? alias_class(key, j) : Int((key >> (4 * (j - 1))) & 0xf) + 1
@@ -387,4 +643,130 @@ function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::AnyCUDAJ
     end
     classes = Int[c for (c, inv) in class_inv if inv]
     return isempty(classes) ? false : sort!(classes)
+end
+
+function _kernel_argument_streaming_stores(@nospecialize(job::AnyCUDAJob))
+    mask = job.config.params.alias_streaming_mask
+    mask == 0 && return false
+    if mask == typemax(UInt64)
+        # All classes certified aligned (including >64-leaf kernels up to 256+ leaves)
+        spec = GPUCompiler.kernel_argument_alias_classes(job)
+        spec === nothing && return true
+        return sort!(unique(Int[c for (_, _, c) in spec]))
+    end
+    classes = Int[]
+    for bit in 0:63
+        ((mask >> bit) & UInt64(1)) != 0 && push!(classes, bit + 1)
+    end
+    return classes
+end
+
+_kernel_argument_l2_256b_loads(@nospecialize(job::AnyCUDAJob)) =
+    job.config.params.alias_l2_256b
+
+if isdefined(GPUCompiler, :kernel_argument_streaming_stores)
+    GPUCompiler.kernel_argument_streaming_stores(@nospecialize(job::AnyCUDAJob)) =
+        _kernel_argument_streaming_stores(job)
+end
+if isdefined(GPUCompiler, :kernel_argument_l2_256b_loads)
+    GPUCompiler.kernel_argument_l2_256b_loads(@nospecialize(job::AnyCUDAJob)) =
+        _kernel_argument_l2_256b_loads(job)
+end
+
+@inline function _push_aligned_flags!(flags::Vector{Bool}, x::T) where {T}
+    if alias_pointer_offset(T) !== nothing
+        push!(flags, alias_streaming_aligned(x))
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        _push_field_aligned_flags!(flags, x)
+    end
+    return flags
+end
+
+@inline @generated function _push_field_aligned_flags!(flags::Vector{Bool}, x::T) where {T}
+    n = fieldcount(T)
+    n == 0 && return :flags
+    stmts = Expr[]
+    for i in 1:n
+        ft = fieldtype(T, i)
+        ft isa DataType && isconcretetype(ft) || continue
+        push!(stmts, :(_push_aligned_flags!(flags, getfield(x, $i))))
+    end
+    isempty(stmts) && return :flags
+    quote
+        $(stmts...)
+        return flags
+    end
+end
+
+"""
+    streaming_aligned_mask(f, args::Tuple, key::AliasKey) -> UInt64
+
+Compute the bitmask of alias classes (bit `c-1` = class `c`) whose EVERY leaf array
+argument satisfies 32-byte base-pointer and leading-row-pitch alignment (`alias_streaming_aligned`).
+Supports `<=16` packed keys, `ALL_DISJOINT_KEY` (up to 256+ leaves; returns `typemax(UInt64)`
+when `L > 64` and all leaves are aligned), `AliasPartition` (up to 256 leaves), and
+`LARGE_ALIAS_KEY_TAG` (`0x1`) fallback partitions.
+"""
+function streaming_aligned_mask(f::F, args::Tuple, key::AliasKey) where {F}
+    key === UInt64(0) && return UInt64(0)
+    scratch = _alias_scratch()
+    flags = scratch.flags
+    empty!(flags)
+    _push_aligned_flags!(flags, f)
+    _push_field_aligned_flags!(flags, args)
+    L = length(flags)
+    L == 0 && return UInt64(0)
+    if key === ALL_DISJOINT_KEY
+        if L > 64
+            return all(flags) ? typemax(UInt64) : UInt64(0)
+        end
+        mask = UInt64(0)
+        @inbounds for j in 1:L
+            flags[j] && (mask |= UInt64(1) << (j - 1))
+        end
+        return mask
+    elseif key isa AliasPartition
+        max_c = 0
+        @inbounds for j in 1:L
+            c = alias_class(key, j)
+            c > 0 || return UInt64(0)
+            c > max_c && (max_c = c)
+        end
+        if max_c > 64
+            return all(flags) ? typemax(UInt64) : UInt64(0)
+        end
+        present = UInt64(0)
+        all_ok = typemax(UInt64)
+        @inbounds for j in 1:L
+            bit = UInt64(1) << (alias_class(key, j) - 1)
+            present |= bit
+            flags[j] || (all_ok &= ~bit)
+        end
+        return present & all_ok
+    elseif (key & UInt64(0xf)) == LARGE_ALIAS_KEY_TAG
+        part = _lookup_large_partition(key)
+        part === nothing && return UInt64(0)
+        length(part) == L || return UInt64(0)
+        max_c = maximum(part)
+        if max_c > 64
+            return all(flags) ? typemax(UInt64) : UInt64(0)
+        end
+        present = UInt64(0)
+        all_ok = typemax(UInt64)
+        @inbounds for j in 1:L
+            bit = UInt64(1) << (part[j] - 1)
+            present |= bit
+            flags[j] || (all_ok &= ~bit)
+        end
+        return present & all_ok
+    end
+    present = UInt64(0)
+    all_ok = typemax(UInt64)
+    @inbounds for j in 1:L
+        c = Int((key >> (4 * (j - 1))) & 0xf)
+        bit = UInt64(1) << c
+        present |= bit
+        flags[j] || (all_ok &= ~bit)
+    end
+    return present & all_ok
 end
