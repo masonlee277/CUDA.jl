@@ -354,6 +354,32 @@ function take_ownership!(managed::Managed{M}; state=active_state(),
   # accessing memory on another stream: ensure the data is ready and take ownership.
   # (the default streams are specific to a context, so also check that.)
   if managed.stream != stream || managed.stream_ctx != state.context
+    fork = task_local_state!().concurrent_fork
+    if fork !== nothing && !external && managed.stream_ctx == state.context
+      if (stream === fork.stream_b && managed.stream === fork.stream_a) ||
+         (stream === fork.stream_a && managed.stream === fork.stream_b)
+        # Concurrent sibling streams inside `green_ctx_fork_join!`: both already waited on
+        # the fork event (and any external pre-fork dependency), so skip inter-sibling
+        # handoff and re-parent `managed` to `fork.parent` after the join.
+        push!(fork.shared, managed)
+        managed.dirty = true
+        return managed
+      elseif (stream === fork.stream_a || stream === fork.stream_b) &&
+             managed.stream !== fork.parent && managed.dirty && !is_completed(managed)
+        # Memory was last used on a third stream unrelated to `fork.parent`: make the
+        # sibling stream wait on that third stream too so it stays ordered if it reads
+        # `managed` later without waiting on `stream`.
+        sibling = stream === fork.stream_a ? fork.stream_b : fork.stream_a
+        if can_handoff(managed, sibling) && !is_ordered(managed, sibling)
+          @lock stream_disposal_lock begin
+            if !recycled(managed) && isvalid(managed.stream)
+              stream_wait(sibling, managed.stream)
+            end
+          end
+        end
+      end
+    end
+
     on_device = can_handoff(managed, stream)
     if on_device && is_ordered(managed, stream)
       # `stream` already waits for the last use on the device. an external consumer

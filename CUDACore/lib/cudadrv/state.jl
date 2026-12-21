@@ -43,6 +43,15 @@ const default_device = Ref{Union{Nothing,CuDevice}}(nothing)
 # that are nested in another one's conversion (each takes two, see `take_managed_buffer!`)
 const MANAGED_BUFFERS = 8
 
+# active eager fork-join group for `green_ctx_fork_join!`, preventing `take_ownership!`
+# from inserting serializing handoff waits between explicitly concurrent sibling streams
+struct ConcurrentFork
+    parent::CuStream
+    stream_a::CuStream
+    stream_b::CuStream
+    shared::Vector{Any}
+end
+
 mutable struct TaskLocalState
     device::CuDevice
     context::CuContext
@@ -60,6 +69,10 @@ mutable struct TaskLocalState
     # launches don't allocate (`Vector{Managed}`s, see `take_managed_buffer!`)
     managed_buffers::Vector{Any}
 
+    # active concurrent fork-join group, or `nothing` outside `green_ctx_fork_join!`
+    concurrent_fork::Union{Nothing,ConcurrentFork}
+    const fork_shared::Vector{Any}
+
     function TaskLocalState(dev::CuDevice=something(default_device[], CuDevice(0)),
                             ctx::CuContext = context(dev))
         math_mode = something(default_math_mode[],
@@ -68,7 +81,7 @@ mutable struct TaskLocalState
         new(dev, ctx, Union{Nothing,CuStream}[nothing for _ in 1:ndevices()],
             Cint[0 for _ in 1:ndevices()],
             math_mode, math_precision, nothing, false,
-            sizehint!([], MANAGED_BUFFERS))
+            sizehint!([], MANAGED_BUFFERS), nothing, Any[])
     end
 end
 

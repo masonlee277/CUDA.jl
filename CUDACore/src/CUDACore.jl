@@ -123,8 +123,9 @@ include("compiler/execution.jl")
 include("compiler/aliasing.jl")
 include("compiler/exceptions.jl")
 
-# graphs
+# graphs & green contexts
 include("graph.jl")
+include("green_context.jl")
 
 # array implementation
 include("utilities.jl")

@@ -102,7 +102,7 @@ end
 
 mutable struct CaptureScope
     Base.@atomic state::CaptureScopeState
-    const stream::CuStream
+    stream::CuStream
     const context::CuContext
     const owner::Task
     # tasks other than the owner that submitted operations
