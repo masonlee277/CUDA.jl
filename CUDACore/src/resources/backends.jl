@@ -383,11 +383,16 @@ function host_pool()
   end::Union{Nothing,CuMemoryPool}
 end
 
+# `AEOLUS_INFRA_DISABLE` is a comma-separated list of the optimizations to switch off
+infra_disabled(id) = id in eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
+
 # how many bytes the host pool keeps when a stream, event or context is synchronized. by
 # default a pool then returns all unused memory to the system, and reusing memory requires
 # pinning it again. pinned memory can't be swapped out, so don't keep most of it either.
 host_pool_threshold() = if haskey(ENV, "JULIA_CUDA_HOST_POOL_THRESHOLD")
   UInt64(parse_limit(ENV["JULIA_CUDA_HOST_POOL_THRESHOLD"]))
+elseif infra_disabled("F90")
+  UInt64(0)
 else
   UInt64(Sys.total_memory() ÷ 4)
 end
