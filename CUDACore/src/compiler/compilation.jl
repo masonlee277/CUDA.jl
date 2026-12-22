@@ -273,9 +273,12 @@ function rewrite_ptx_header(asm, ptx::VersionNumber, sm::SMVersion)
 end
 
 function GPUCompiler.mcgen(@nospecialize(job::AnyCUDAJob), mod::LLVM.Module, format)
+    # (some back-ends modify the module, after which accesses can't be traced to arguments)
+    accesses = argument_accesses(job, mod)
     asm = invoke(GPUCompiler.mcgen,
                  Tuple{CompilerJob{PTXCompilerTarget}, LLVM.Module, typeof(format)},
                  job, mod, format)
+    accesses === nothing || store_accesses!(mod, accesses)
     # object code is LTO-IR from libNVVM, for linking with nvJitLink
     format == LLVM.CodeGenFileType.Object && return asm
 
@@ -313,6 +316,13 @@ end
 
 ## compiler implementation (cache, configure, compile, and link)
 
+# whether a kernel reads and writes each of the device arrays in its arguments, in the order in
+# which `_alias_leaves` lists them (see `argument_accesses`)
+struct ArgumentAccesses
+    reads::BitVector
+    writes::BitVector
+end
+
 # GPUCompiler 2.0 caching: back-ends attach a mutable results struct to each cached
 # `CodeInstance` (on Julia 1.11+ this is Julia's integrated code cache, which also persists
 # artifacts through package precompilation; on 1.10 it's a session-local store). Compilation
@@ -327,13 +337,15 @@ mutable struct CUDACompilerResults
     exception_sites::Vector{GPUCompiler.ExceptionSite}
     # which arguments the kernel takes as a pointer to a copy in device memory
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
+    # which arguments the kernel accesses, if known
+    accesses::Union{Nothing,ArgumentAccesses}
 
     # session-local kernel handles and their state, linear-scanned by context; usually holds
     # a single entry
     kernels::Vector{Tuple{CuContext,CuFunction,KernelState}}
 
     CUDACompilerResults() = new(nothing, nothing, GPUCompiler.Relocations(),
-                                GPUCompiler.ExceptionSite[], nothing,
+                                GPUCompiler.ExceptionSite[], nothing, nothing,
                                 Tuple{CuContext,CuFunction,KernelState}[])
 end
 
@@ -607,6 +619,7 @@ const PTXResult = @NamedTuple{asm::String, entry::String,
                               relocations::GPUCompiler.Relocations,
                               exception_sites::Vector{GPUCompiler.ExceptionSite},
                               param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan},
+                              accesses::Union{Nothing,ArgumentAccesses},
                               needs_cudadevrt::Bool}
 
 # check that the kernel can be launched, and lower it to PTX
@@ -647,7 +660,7 @@ function emit_ptx(@nospecialize(job::CompilerJob))
         end
 
         PTXResult((asm, meta.entry.name, relocs, meta.exception_sites,
-                   meta.param_spill, needs_cudadevrt))
+                   meta.param_spill, stored_accesses(ir), needs_cudadevrt))
     end
     try
         # (calls in another world aren't inferred)
@@ -905,6 +918,7 @@ end
         plan = ptx.param_spill
         res.param_spill = plan === nothing || isempty(plan.spilled) ? nothing : plan
         res.param_spill === nothing || log_param_spill(job, res.param_spill)
+        res.accesses = ptx.accesses
         res.image = image
         return res
     finally

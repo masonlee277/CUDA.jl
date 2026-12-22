@@ -257,3 +257,32 @@ end
     return unsafe_store!(p, x, i, Val(align))
 end
 @inline unsafe_store_evict_first!(p::LLVMPtr, x, i::Integer=1, align::Val=Val(1)) = unsafe_store!(p, x, i, align)
+
+
+## L2 cache discards (sm_80+, PTX ISA 7.4+)
+
+@public unsafe_discard!, L2_DISCARD_BYTES
+
+"The number of bytes that [`unsafe_discard!`](@ref) drops, and the alignment that it requires."
+const L2_DISCARD_BYTES = 128
+
+@device_function discard_bits!(addr::UInt64) = Base.llvmcall(
+    """call void asm sideeffect "discard.global.L2 [\$0], 128;", "l,~{memory}"(i64 %0)
+       ret void""", Cvoid, Tuple{UInt64}, addr)
+
+"""
+    CUDACore.unsafe_discard!(p::LLVMPtr{T,AS.Global})
+
+Drop the $L2_DISCARD_BYTES bytes at `p` from the L2 cache, without writing them back to memory if
+they had been modified. `p` has to be aligned to as many bytes.
+
+The bytes are undefined until they are written again. A discard acts like a write: it races with
+every other access to these bytes that isn't ordered with it by a barrier or by the end of the
+kernel, including reads by other threads. A single thread per $L2_DISCARD_BYTES bytes should do it.
+
+This only saves memory bandwidth, and does nothing on compute capabilities below 8.0.
+"""
+@inline function unsafe_discard!(p::LLVMPtr{<:Any,AS.Global})
+    has_l2_eviction_hints() && discard_bits!(UInt64(UInt(p)))
+    return
+end

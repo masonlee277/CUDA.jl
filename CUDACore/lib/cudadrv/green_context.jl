@@ -1,11 +1,14 @@
 # Green Context management (CUDA 12.4+ spatial SM partitioning)
 
 export CuGreenContext, split_sm_resources, auto_sm_split
-@public sm_resource, sm_count, sm_partition_granularity, split_green_contexts, predict_green_ctx_overlap
+@public sm_resource, sm_count, sm_partition_granularity, split_green_contexts, predict_green_ctx_overlap,
+        split_by_locality_domain, workqueue_config_resource, WORKQUEUE_SCOPE_DEVICE_CTX,
+        WORKQUEUE_SCOPE_GREEN_CTX_BALANCED
 
 @enum_without_prefix visibility=:public CUgreenCtxCreate_flags CU_
 @enum_without_prefix visibility=:public CUdevSmResourceSplitByCount_flags CU_
 @enum_without_prefix visibility=:public CUdevResourceType CU_
+@enum_without_prefix visibility=:public CUdevWorkqueueConfigScope CU_
 
 @inline _zero_dev_resource() = CUdevResource(ntuple(_ -> 0x00, Val(144)))
 
@@ -49,6 +52,49 @@ function sm_partition_granularity(dev::CuDevice=device(); flags::Integer=0)
 end
 
 """
+    split_by_locality_domain([dev::CuDevice]) -> Vector{CUdevResource}
+
+Split the SMs of `dev` into those of each of its [`locality_domain_count`](@ref) domains. Memory
+of the same domain is close to them (see [`localized_memory_pool`](@ref)).
+"""
+function split_by_locality_domain(dev::CuDevice=device())
+    input = sm_resource(dev)
+    count = locality_domain_count(dev)
+    count == 1 && return [input]
+    # an SM count of 0 asks for all that there are
+    params = map(0:count-1) do domain
+        CU_DEV_SM_RESOURCE_GROUP_PARAMS(0, 0, 0, CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID, domain,
+                                        ntuple(_ -> Cuint(0), Val(11)))
+    end
+    results = Base.fill(_zero_dev_resource(), count)
+    cuDevSmResourceSplit(results, Cuint(count), Ref(input), Ref(_zero_dev_resource()), Cuint(0), params)
+    return results
+end
+
+"""
+    workqueue_config_resource([dev::CuDevice]; scope=WORKQUEUE_SCOPE_GREEN_CTX_BALANCED,
+                              concurrency=nothing) -> CUdevResource
+
+Describe which hardware queues a green context submits its work to. By default, green contexts
+with this resource use queues that don't overlap, when possible, so that work in one doesn't wait
+for unrelated work in another. `concurrency` is the number of streams expected to be active.
+"""
+function workqueue_config_resource(dev::CuDevice=device();
+                                   scope::CUdevWorkqueueConfigScope=WORKQUEUE_SCOPE_GREEN_CTX_BALANCED,
+                                   concurrency::Union{Nothing,Integer}=nothing)
+    _check_green_ctx_support()
+    res = Ref(_zero_dev_resource())
+    cuDeviceGetDevResource(dev, res, DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG)
+    config = res[].wqConfig
+    GC.@preserve res begin
+        ptr = Base.unsafe_convert(Ptr{CUdevResource}, res)
+        ptr.wqConfig = CUdevWorkqueueConfigResource(
+            config.device, something(concurrency, config.wqConcurrencyLimit), scope)
+    end
+    return res[]
+end
+
+"""
     CuGreenContext(dev::CuDevice, resource::CUdevResource; flags=GREEN_CTX_DEFAULT_STREAM)
     CuGreenContext(resource::CUdevResource; dev=device(), flags=GREEN_CTX_DEFAULT_STREAM)
     CuGreenContext(f::Function, dev::CuDevice, resource::CUdevResource; kwargs...)
@@ -59,6 +105,8 @@ Create a CUDA Green Context provisioning the hardware resources described by `re
 A green context shares the address space and allocations of `dev`'s primary context while
 spatially restricting kernels launched on streams created via `CuStream(gctx)` to its
 provisioned SMs.
+
+Pass a vector to combine SMs with other resources (see [`workqueue_config_resource`](@ref)).
 """
 mutable struct CuGreenContext
     const handle::CUgreenCtx
@@ -67,15 +115,15 @@ mutable struct CuGreenContext
     const ctx::CuContext
     const sm_count::Int
 
-    function CuGreenContext(dev::CuDevice, resource::CUdevResource;
+    function CuGreenContext(dev::CuDevice, resource::Union{CUdevResource,Vector{CUdevResource}};
                             flags::Union{Integer,CUgreenCtxCreate_flags}=GREEN_CTX_DEFAULT_STREAM)
         _check_green_ctx_support()
         # Ensure the primary context is active before creating a green context
         # (avoids repeated primary context bring-up/teardown).
         primary_ctx = context(dev)
-        res_ref = Ref(resource)
+        resources = resource isa Vector ? resource : [resource]
         desc_ref = Ref{CUdevResourceDesc}(C_NULL)
-        cuDevResourceGenerateDesc(desc_ref, res_ref, Cuint(1))
+        cuDevResourceGenerateDesc(desc_ref, resources, Cuint(length(resources)))
 
         handle_ref = Ref{CUgreenCtx}(C_NULL)
         cuGreenCtxCreate(handle_ref, desc_ref[], dev, UInt32(flags))
@@ -92,11 +140,12 @@ mutable struct CuGreenContext
     end
 end
 
-CuGreenContext(resource::CUdevResource; dev::CuDevice=device(),
+CuGreenContext(resource::Union{CUdevResource,Vector{CUdevResource}}; dev::CuDevice=device(),
                flags::Union{Integer,CUgreenCtxCreate_flags}=GREEN_CTX_DEFAULT_STREAM) =
     CuGreenContext(dev, resource; flags)
 
-function CuGreenContext(f::Function, dev::CuDevice, resource::CUdevResource; kwargs...)
+function CuGreenContext(f::Function, dev::CuDevice,
+                        resource::Union{CUdevResource,Vector{CUdevResource}}; kwargs...)
     gctx = CuGreenContext(dev, resource; kwargs...)
     try
         return f(gctx)
@@ -189,9 +238,35 @@ function _align_sm_counts(total_sms::Int, gran::Int, sm_counts::NTuple{N,Integer
     return NTuple{N,Int}(counts)
 end
 
+# SMs that the partitions leave over because they don't fill another group of `gran` SMs, e.g.
+# 4 of the 132 SMs of an H100. a split that leaves out whole groups does so on purpose.
+function _spare_sms(total_sms::Int, gran::Int, sm_counts::NTuple{N,Int}) where {N}
+    rest = total_sms - sum(sm_counts)
+    return rest < gran ? rest - rest % 2 : 0    # (SMs are assigned in pairs)
+end
+
+# split `input` into structured groups with a single call (CUDA 13.0+), and give `spare` more SMs
+# to the largest one.
+function _split_sm_groups(input::CUdevResource, gran::Int, sm_counts::NTuple{N,Int},
+                          spare::Int) where {N}
+    # SMs are assigned to one group after the other. the group with the spare SMs comes last, so
+    # that it doesn't break up groups of `gran` SMs that the others need.
+    order = spare > 0 ? sortperm([sm_counts...]) : [1:N;]
+    params = map(enumerate(order)) do (position, i)
+        extra = position == N ? spare : 0
+        group_flags = extra > 0 ? CU_DEV_SM_RESOURCE_GROUP_BACKFILL : CU_DEV_SM_RESOURCE_GROUP_DEFAULT
+        CU_DEV_SM_RESOURCE_GROUP_PARAMS(Cuint(sm_counts[i] + extra), Cuint(gran), Cuint(0),
+                                        Cuint(group_flags), Cuint(0),
+                                        ntuple(_ -> Cuint(0), Val(11)))
+    end
+    results = Base.fill(_zero_dev_resource(), N)
+    cuDevSmResourceSplit(results, Cuint(N), Ref(input), Ref(_zero_dev_resource()), Cuint(0), params)
+    return NTuple{N,CUdevResource}(results[invperm(order)])
+end
+
 """
     split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
-                       min_count=nothing, flags=0) -> NTuple{N,CUdevResource}
+                       min_count=nothing, flags=0, backfill=false) -> NTuple{N,CUdevResource}
     split_sm_resources(sm_counts::Tuple; dev=device(), kwargs...)
 
 Partition the SMs of `dev` into `N` strictly disjoint `CUdevResource` groups matching
@@ -202,10 +277,14 @@ granularity (`2` SMs on `sm_75`, `8` SMs on `sm_90`/`sm_100`, queried live from
 Uses `cuDevSmResourceSplitByCount` for symmetric splits and full-device 2-way splits, and
 `cuDevSmResourceSplit` (CUDA 13.0+) or recursive green-context bisection (CUDA 12.4–12.9)
 for general asymmetric multi-way splits.
+
+The SMs of a device don't always fill groups of that granularity: 4 of the 132 SMs of an H100
+are left over. With `backfill=true`, a split that uses all groups gives them to its largest
+partition. This needs CUDA 13.0 and default `flags`, otherwise these SMs stay idle.
 """
 function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
                             min_count::Union{Nothing,Integer}=nothing,
-                            flags::Integer=0) where {N}
+                            flags::Integer=0, backfill::Bool=false) where {N}
     _check_green_ctx_support()
     input_res = sm_resource(dev)
     sm = input_res.sm
@@ -217,6 +296,10 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
     eff_min = min_count === nothing ? gran : max(gran, Int(min_count))
 
     aligned = _align_sm_counts(total_sms, gran, sm_counts; min_count=eff_min)
+    structured = driver_version() >= v"13.0" && flags == 0
+    spare = backfill && structured ? _spare_sms(total_sms, gran, aligned) : 0
+    spare > 0 && return _split_sm_groups(input_res, gran, aligned, spare)
+
     input_ref = Ref(input_res)
     rem_ref = Ref(_zero_dev_resource())
 
@@ -247,15 +330,7 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
 
     # General asymmetric / partial-device / N>=3 split:
     # CUDA 13.0+ provides structured single-call `cuDevSmResourceSplit`.
-    if driver_version() >= v"13.0" && flags == 0
-        results = Base.fill(_zero_dev_resource(), N)
-        params = [CU_DEV_SM_RESOURCE_GROUP_PARAMS(
-                      Cuint(aligned[i]), Cuint(gran), Cuint(0), Cuint(0), Cuint(0),
-                      ntuple(_ -> Cuint(0), Val(11)))
-                  for i in 1:N]
-        cuDevSmResourceSplit(results, Cuint(N), input_ref, rem_ref, Cuint(0), params)
-        return NTuple{N,CUdevResource}(results)
-    end
+    structured && return _split_sm_groups(input_res, gran, aligned, 0)
 
     # Fallback for CUDA 12.4–12.9 (or non-zero SplitByCount flags):
     # Iteratively bisect off each partition via `cuDevSmResourceSplitByCount`.
@@ -303,7 +378,7 @@ split_sm_resources(sm_counts::Tuple; dev::CuDevice=device(), kwargs...) =
 
 """
     split_green_contexts(dev::CuDevice, sm_counts::NTuple{N,Integer};
-                         min_count=nothing, flags=0,
+                         min_count=nothing, flags=0, backfill=false,
                          ctx_flags=GREEN_CTX_DEFAULT_STREAM) -> NTuple{N,CuGreenContext}
 
 Convenience wrapper combining [`split_sm_resources`](@ref) and [`CuGreenContext`](@ref) to
@@ -311,9 +386,9 @@ produce `N` strictly disjoint green contexts on `dev`.
 """
 function split_green_contexts(dev::CuDevice, sm_counts::NTuple{N,Integer};
                               min_count::Union{Nothing,Integer}=nothing,
-                              flags::Integer=0,
+                              flags::Integer=0, backfill::Bool=false,
                               ctx_flags::Union{Integer,CUgreenCtxCreate_flags}=GREEN_CTX_DEFAULT_STREAM) where {N}
-    resources = split_sm_resources(dev, sm_counts; min_count, flags)
+    resources = split_sm_resources(dev, sm_counts; min_count, flags, backfill)
     gctxs = Vector{CuGreenContext}(undef, N)
     created = 0
     try
