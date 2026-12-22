@@ -219,7 +219,8 @@ function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=not
     cf = cudaconvert(f)
     ak = CUDACore.default_alias_key(typeof(cf), tt)
     clustersize = _resolve_clustersize(backend, kwargs)
-    kernel = _cuda_cufunction_as(backend, cf, tt, tt, ak, clustersize; name, kwargs...)
+    kernel = _cuda_cufunction_as(backend, cf, tt, tt, ak, clustersize; name,
+                                 argument_bounds=CUDACore.default_argument_bounds(), kwargs...)
     return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
 end
 
@@ -237,7 +238,8 @@ if isdefined(KA, :kernel_function_as)
         cf = cudaconvert(f)
         ak = CUDACore.default_alias_key(typeof(cf), tt)
         clustersize = _resolve_clustersize(backend, kwargs)
-        kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, ak, clustersize; name, kwargs...)
+        kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, ak, clustersize; name,
+                                     argument_bounds=CUDACore.default_argument_bounds(), kwargs...)
         return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
     end
 end
@@ -280,7 +282,9 @@ if isdefined(KA, :supports_launch_converted)
         akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
         clustersize = _resolve_clustersize(backend, kwargs)
         kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, akw.alias_key, clustersize;
-                                     alias_streaming_mask=akw.alias_streaming_mask, name, kwargs...)
+                                     alias_streaming_mask=akw.alias_streaming_mask,
+                                     argument_bounds=akw.argument_bounds, name,
+                                     kwargs...)
         return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
     end
 
@@ -330,7 +334,7 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     compiled_tt = exact ? KA.without_bounds_check(tt_dyn) : tt_dyn
     cf = cudaconvert(obj.f)
     akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
-    source = CUDACore.methodinstance(typeof(cf), compiled_tt)
+    source = CUDACore.methodinstance(CUDACore.device_type(typeof(cf)), CUDACore.device_type(compiled_tt))
     bk_kw = (; always_inline=backend.always_inline, fastmath=backend.fastmath, rdc=backend.rdc,
                maxthreads=length(KA.workitems(iterspace)))
     raw_kw = merge(bk_kw, akw, values(kwargs))
@@ -343,8 +347,7 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     if backend.clustersize !== nothing && !haskey(values(kwargs), :clustersize)
         raw_kw = merge(raw_kw, (; clustersize=backend.clustersize))
     end
-    policy = CUDACore.KERNEL_POLICY_HOOK[]
-    eff_kw = policy === nothing ? raw_kw : policy(source, raw_kw)
+    eff_kw = CUDACore.apply_policy(source, raw_kw)
     config = CUDACore._compiler_config(nothing; eff_kw...)
     job = CUDACore.CompilerJob(source, config)
     return CUDACore.emit_ptx(job), job
@@ -655,7 +658,8 @@ PrecompileTools.@compile_workload try
     precompile(Tuple{typeof(Core.kwcall),
                      @NamedTuple{name::Nothing, always_inline::Bool, fastmath::Bool, rdc::Bool,
                                  alias_invariant::Bool, alias_key::UInt64,
-                                 alias_streaming_mask::UInt64, alias_l2_256b::Bool},
+                                 alias_streaming_mask::UInt64, alias_l2_256b::Bool,
+                                 argument_bounds::CUDACore.ArgumentBounds},
                      typeof(CUDACore.cufunction_link), Core.MethodInstance})
     K = KI.Kernel{CUDABackend, CUDACore.CUDAKernels.CompiledKernel{CUDACore.HostKernel{F, tt}, F}}
     precompile(Tuple{typeof(KI.launch), K, Dims{3}, Dims{3}, Tuple{typeof(ctx), Arr, KA.ConstArg{Arr}}})

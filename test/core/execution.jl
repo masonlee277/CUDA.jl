@@ -1299,6 +1299,17 @@ end
     @test f(2) == 2
 end
 
+@testset "disabled optimizations" begin
+    # each list gives a target of its own, also after another one was used
+    for list in ("F1", "F1,F2", nothing, "F1")
+        withenv("AEOLUS_INFRA_DISABLE" => list) do
+            CUDACore.read_switches!()
+            @test CUDACore.compiler_config(device()).target.disable == CUDACore.GPUCompiler.default_disabled()
+        end
+    end
+    CUDACore.read_switches!()
+end
+
 @testset "parameter space" begin
     # arguments that don't fit the parameter space are passed through device memory
     function select(out, x, idx)
@@ -2145,6 +2156,169 @@ end
 
 ############################################################################################
 
+struct ShiftedArray{A}
+    data::A
+    shift::Int
+end
+struct CopyStride
+    bytes::Int
+end
+CUDACore.pointer_displacement(x::CopyStride) = x.bytes
+struct ShiftedStride{A}
+    data::A
+    stride::CopyStride
+end
+
+@testset "argument bounds" begin
+    using CUDACore: ArgumentBounds, GPUCompiler, argument_bounds, weaken
+    # (made-up addresses: nothing is loaded)
+    fake(bytes; address=0x100000000) =
+        CuDeviceArray{Float32,1,CUDACore.AS.Global}(
+            reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, UInt(address)), (bytes ÷ 4,))
+    bounds(args...) = argument_bounds(identity, args)
+    margin = 2^24
+
+    # every offset fits, with a margin for accesses to other elements than the first
+    @test bounds() === ArgumentBounds(31, true)
+    @test bounds(fake(2^20)) === ArgumentBounds(31, true)
+    for bits in 31:35
+        @test bounds(fake(2^bits - margin - 4)).reach == bits
+        @test bounds(fake(2^bits - margin)).reach == (bits == 35 ? 0 : bits + 1)
+    end
+    @test bounds(fake(2^36)).reach == 0
+    @test bounds(fake(16), (1, fake(2^32)), 2f0).reach == 33
+
+    # integers count in 32 bits up to 2^30, and the size of an array is one of them
+    @test bounds(2^30, -2^30).small_integers
+    @test !bounds(2^30 + 1).small_integers
+    @test !bounds(-2^30 - 1).small_integers
+    @test !bounds((1, ShiftedArray(fake(16), typemin(Int)))).small_integers
+    @test bounds(typemax(UInt64), typemax(Int32)).small_integers
+    @test argument_bounds(ShiftedArray(fake(2^32), 2^31), ()) === ArgumentBounds(33, false)
+
+    # kernels can move the pointer of an array to other copies of it
+    @test bounds(fake(2^30), CopyStride(2^30 - margin - 4)).reach == 31
+    @test bounds(fake(2^30), CopyStride(2^30)).reach == 32
+    # also from inside of other arguments, where it counts once for each of them
+    far = CopyStride(3 * 2^30)
+    @test bounds(fake(2^12), far).reach == 32
+    @test bounds(fake(2^12), (far,)).reach == 32
+    @test bounds(fake(2^12), (1, (; far)), far).reach == 33
+    @test argument_bounds(ShiftedStride(fake(2^12), far), ()).reach == 32
+
+    # a kernel can be launched with smaller arrays than it was compiled for, but not larger ones
+    @test weaken(ArgumentBounds(33, true), ArgumentBounds(31, true)) === ArgumentBounds(33, true)
+    @test weaken(ArgumentBounds(31, true), ArgumentBounds(33, false)) === ArgumentBounds(33, false)
+    @test weaken(ArgumentBounds(31, false), ArgumentBounds(0, true)) === ArgumentBounds(0, false)
+    @test weaken(ArgumentBounds(0, true), ArgumentBounds(31, true)) === ArgumentBounds(0, true)
+
+    # what the compiler is told
+    function shift!(y, x)
+        i = threadIdx().x
+        @inbounds y[i] = x.data[i + x.shift]
+        return
+    end
+    A = CuDeviceArray{Float32,1,CUDACore.AS.Global}
+    source = GPUCompiler.methodinstance(typeof(shift!), Tuple{A,ShiftedArray{A}})
+    job(; kwargs...) =
+        GPUCompiler.CompilerJob(source, CUDACore.compiler_config(device(); kernel=true, kwargs...))
+    known = job(; argument_bounds=ArgumentBounds(33, true))
+    pointer, shift = fieldoffset(A, 1), fieldoffset(ShiftedArray{A}, 2)
+    @test GPUCompiler.kernel_argument_reach(known) == [(2, pointer, 33), (3, pointer, 33)]
+    @test (3, shift) in GPUCompiler.kernel_argument_small_integers(known)
+    @test GPUCompiler.kernel_argument_reach(job()) === nothing
+    @test GPUCompiler.kernel_argument_small_integers(job()) === nothing
+
+    # a kernel is respecialized for arguments that exceed its bounds
+    function copy_beyond!(y, x, shift, bound)
+        i = threadIdx().x
+        @inbounds y[i] = i + shift > bound ? x[i] : 0f0
+        return
+    end
+    y, x = CUDA.zeros(Float32, 32), CuArray(Float32.(1:32))
+    kernel = @cuda launch=false copy_beyond!(y, x, 0, 0)
+    @test kernel.argument_bounds === ArgumentBounds(31, true)
+    kernel(y, x, 0, 16; threads=32)
+    @test Array(y) == [zeros(16); 17:32]
+    compiled = Any[]
+    GPUCompiler.with_compile_hook(job -> push!(compiled, job.config.params.argument_bounds)) do
+        kernel(y, x, 2^31, 2^31 - 1; threads=32)
+    end
+    @test unique(compiled) == [ArgumentBounds(31, false)]
+    @test Array(y) == 1:32
+end
+
+@testset "32-bit offsets and integers" begin
+    # An array that starts `n` elements before `x`, so that kernels find the elements of `x` at the
+    # end of it without that anybody has to allocate all of it
+    before(x::CuArray{T}, n, dims...) where {T} =
+        CuDeviceArray{T,length(dims),CUDACore.AS.Global}(pointer(cudaconvert(x)) - n * sizeof(T), dims)
+    x, y = CuArray(Float32.(1:32)), CUDA.zeros(Float32, 32)
+
+    # `m * stride` and its multiples don't fit in 32 bits, but their sum is `n`
+    function copy_from!(y, x, n, m, stride)
+        i = threadIdx().x
+        @inbounds y[i] = x[n + i] + x[(i + m) * stride - (i - 1) * (stride - 1) - (m + 1) * stride + n + 1]
+        return
+    end
+    function copy_box!(y, x, i, j, k)
+        i += threadIdx().x
+        @inbounds y[threadIdx().x] = x[i, j, k]
+        return
+    end
+    function store_to!(x, n)
+        i = threadIdx().x
+        @inbounds x[n + i] = -i
+        return
+    end
+    # offsets close to every limit from which on a kernel needs another bit, and in both directions
+    for bits in 31:36, distance in (32, 1, 0, -100)
+        n = 2^(bits - 2) - 2^22 - distance
+        fill!(y, 0)
+        @cuda threads=32 copy_from!(y, before(x, n, n + 32), n, 2^29, 2^10 + 1)
+        @test Array(y) == 2 .* (1:32)
+        z = CuArray(zeros(Float32, 32))
+        @cuda threads=32 store_to!(before(z, n, n + 32), n)
+        @test Array(z) == -1:-1:-32
+    end
+    for (nx, ny, nz) in ((2^14, 2^14, 2), (2^15, 2^15, 3), (2^16 + 1, 2^16 - 1, 1))
+        fill!(y, 0)
+        @cuda threads=32 copy_box!(y, before(x, nx * ny * nz - 32, nx, ny, nz), nx - 32, ny, nz)
+        @test Array(y) == 1:32
+    end
+    for n in (-1, -2^10, -2^21)
+        fill!(y, 0)
+        @cuda threads=32 copy_from!(y, before(x, n, 32), n, 2^29, 2^10 + 1)
+        @test Array(y) == 2 .* (1:32)
+    end
+
+    function arithmetic!(r, a, b)
+        @inbounds begin
+            r[1], r[2], r[3] = a + b, a - b, a * b
+            r[4], r[5] = 3a - 5b, (a + b) * (a - b)
+            r[6], r[7] = b == 0 ? (0, 0) : (Base.sdiv_int(a, b), Base.srem_int(a, b))
+            r[8], r[9], r[10] = min(a, b), max(a, -b), abs(a)
+            r[11], r[12], r[13] = a << 3, a >> 3, a >>> 3
+            r[14], r[15] = a < b, a + b < 2a
+            r[16] = Base.fptosi(Int, Float64(a) * 3)
+            r[17] = 0
+            for k in a:3:a+7
+                r[17] += k * b
+            end
+        end
+        return
+    end
+    limits = (-2^30, -2^30 + 1, -3, 0, 1, 2^16, 2^30 - 1, 2^30)
+    beyond = (-2^31 - 1, -2^30 - 1, 2^30 + 1, 2^31, 2^32 + 3)
+    r = CUDA.zeros(Int, 17)
+    for (a, b) in Iterators.flatten((Iterators.product(limits, limits), Iterators.product(beyond, limits)))
+        @cuda threads=1 arithmetic!(r, a, b)
+        expected = zeros(Int, 17)
+        arithmetic!(expected, a, b)
+        @test Array(r) == expected
+    end
+end
+
 @testset "argument aliasing" begin
     function store_then_load(y, x)
         i = threadIdx().x
@@ -2193,7 +2367,7 @@ end
         @test k_int.fun === k_u64.fun
         # respecialize hits the same cache entry as explicit alias_invariant, alias_key order
         k_inv = cufunction(store_then_load, tt_ab; alias_invariant=false, alias_key=UInt64(0))
-        k_respec = CUDACore.respecialize(k, UInt64(0), 32)
+        k_respec = CUDACore.respecialize(k, UInt64(0), UInt64(0), CUDACore.ArgumentBounds(), 32)
         @test k_respec.fun === k_inv.fun
     end
 
@@ -2663,6 +2837,80 @@ end
             @test CUDACore.alias_key(dummy, sdas20) == CUDACore.ALL_DISJOINT_KEY
             alloc_sda(f::F, args) where {F} = (CUDACore.alias_key(f, args); @allocated CUDACore.alias_key(f, args))
             @test alloc_sda(dummy, sdas20) == 0
+        end
+    end
+
+    @testset "device arrays that don't know their extent" begin
+        @eval struct BarePointerArray{T} <: AbstractArray{T,1}
+            ptr::Core.LLVMPtr{T,CUDACore.AS.Global}
+        end
+        @eval @inline Base.getindex(x::BarePointerArray, i::Integer) = unsafe_load(x.ptr, i)
+        @eval @inline Base.setindex!(x::BarePointerArray{T}, v, i::Integer) where {T} =
+            (unsafe_store!(x.ptr, convert(T, v), i); x)
+        @eval CUDACore.alias_pointer_offset(::Type{<:BarePointerArray}) = 0
+        @eval CUDACore.alias_extent(::BarePointerArray) = nothing
+
+        # the host array that is converted to a `BarePointerArray`
+        @eval struct BarePointerHostArray{A}
+            data::A
+        end
+        @eval function Adapt.adapt_structure(to::CUDACore.KernelAdaptor, x::BarePointerHostArray)
+            dev = Adapt.adapt(to, x.data)
+            start, stop = CUDACore.alias_extent(dev)
+            return CUDACore.HostAliasedArg(BarePointerArray(dev.ptr), CUDACore.AliasExtent(start, stop, (1:length(dev),)))
+        end
+
+        Base.invokelatest() do
+            ha, hb = BarePointerHostArray(a), BarePointerHostArray(b)
+            da, db = cudaconvert(ha), cudaconvert(hb)
+            @test axes(da) == (1:length(a),)
+            @test alias_key(ha, hb) == alias_key(a, b)
+            @test alias_key(ha, ha) == 0
+            # without the extent, every argument may alias every other
+            @test CUDACore.alias_key(store_then_load, (da.dev, db)) == 0
+            @test CUDACore.alias_key(store_then_load, ((da.dev,), 1, db)) == 0
+
+            wrapped = (; x = (da, 2), y = db)
+            @test CUDACore.device_type(typeof(wrapped)) === typeof((; x = (da.dev, 2), y = db.dev))
+            @test CUDACore.device_value(wrapped) === (; x = (da.dev, 2), y = db.dev)
+            @test CUDACore.device_type(Tuple{Type{Float32},Int}) === Tuple{Type{Float32},Int}
+
+            # the kernel is compiled for, and launched with, the array without its extent
+            k = @cuda threads=length(a) store_then_load(ha, hb)
+            @test k.alias_key == alias_key(a, b)
+            expected = Array(a)
+            @cuda threads=length(a) store_then_load(a, b)
+            @test Array(a) == expected
+        end
+
+        # the parent of an array whose indices don't start at 1
+        @eval struct BareOffsetArray{T} <: AbstractArray{T,1}
+            parent::BarePointerArray{T}
+            offset::Int
+        end
+        @eval @inline Base.getindex(x::BareOffsetArray, i::Integer) = x.parent[i - x.offset]
+        @eval @inline Base.parent(x::BareOffsetArray) = x.parent
+        function copy_from_one!(y, x)
+            i = threadIdx().x
+            @inbounds y[i] = x[i]
+            return
+        end
+
+        Base.invokelatest() do
+            x, y = CuArray(Float32.(1:40)), CUDA.zeros(Float32, 32)
+            bare = BarePointerArray(cudaconvert(x).ptr)
+            extent = CUDACore.AliasExtent(CUDACore.alias_extent(cudaconvert(x))..., (-2:37,))
+            shifted = CUDACore.HostAliasedArg(BareOffsetArray(bare, -3), extent)
+            @cuda threads=32 copy_from_one!(y, shifted)
+            @test Array(y) == 4:35
+            @cuda threads=32 copy_from_one!(y, parent(shifted))
+            @test Array(y) == 1:32
+            @test CUDACore.alias_extent(parent(shifted)) == CUDACore.alias_extent(shifted)
+
+            # an array type that doesn't define its parent
+            @test_throws ArgumentError parent(CUDACore.HostAliasedArg(bare, extent))
+            from_one = cudaconvert(BarePointerHostArray(x))
+            @test parent(from_one) === from_one
         end
     end
 

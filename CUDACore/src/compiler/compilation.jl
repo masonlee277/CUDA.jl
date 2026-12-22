@@ -49,6 +49,22 @@ function normalize_clustersize(clustersize)
     return (Int(dim.x), Int(dim.y), Int(dim.z))
 end
 
+"""
+    ArgumentBounds(reach, small_integers)
+
+What a kernel is compiled to assume about the magnitude of its arguments:
+
+- every access to a device array is less than `2^reach - 2^24` bytes away from the pointer that
+  the array holds, unless `reach` is 0 (see `GPUCompiler.kernel_argument_reach`);
+- with `small_integers`, every `Int64` is between `-2^30` and `2^30`
+  (see `GPUCompiler.kernel_argument_small_integers`).
+"""
+struct ArgumentBounds
+    reach::UInt8
+    small_integers::Bool
+end
+ArgumentBounds() = ArgumentBounds(0x00, false)
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
@@ -63,6 +79,10 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_streaming_mask::UInt64 = 0
     # whether to emit `ld.global[.nc].L2::256B` on unit-stride read-only loads (`sm_90+`)
     alias_l2_256b::Bool = false
+    # the magnitude of the integers and array offsets in the arguments
+    argument_bounds::ArgumentBounds = ArgumentBounds()
+    # whether a kernel that spills too much gets more registers than `maxregs`
+    raise_maxregs::Bool = false
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -74,9 +94,38 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_invariant, h)
     h = hash(params.alias_streaming_mask, h)
     h = hash(params.alias_l2_256b, h)
+    h = hash(params.argument_bounds.reach, h)
+    h = hash(params.argument_bounds.small_integers, h)
+    h = hash(params.raise_maxregs, h)
 
     return h
 end
+
+# a hash of the list of optimizations to leave out, for `compiler_config`
+const SWITCHES = Ref(zero(UInt))
+
+# Looking at the environment takes 0.2 µs, too long for every launch, so do so once, when CUDA.jl
+# starts. A program that changes the list later has to call this.
+function read_switches!()
+    SWITCHES[] = hash(GPUCompiler.default_disabled())
+    ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
+    RAISE_REGISTER_LIMIT[] = GPUCompiler.is_enabled("F101")
+    return
+end
+
+"""
+    CUDACore.RAISE_REGISTER_LIMIT
+
+Whether a kernel gets more registers than the compiler policy chose with `maxregs`, if its spills
+would take too much of the L1 cache: more than 5/12 of it, for all warps that run at the same time.
+A limit from the caller always stays as it is.
+
+The threshold lies between two kernels that were measured on a T4 with its 64 KiB. One spills 24 KiB
+with 64 registers, and was 8% slower with 96. The other spills 28 KiB with 72 registers, and was 17%
+faster with 80. For an H100, counting which spills leave the cache by their reuse distance suggests
+that 104 of 256 KiB are fine. That isn't measured.
+"""
+const RAISE_REGISTER_LIMIT = Ref(true)
 
 # Configurable defaults & optional per-kernel compiler policy hook
 const DEFAULT_FTZ             = Ref{Union{Nothing,Bool}}(nothing)
@@ -98,6 +147,35 @@ policy callback here to select per-kernel compiler options (e.g. `codegen`, `lsr
 `prec_div`, `ftz`, `shared_recip`) without coupling model-specific names into `CUDA.jl`.
 """
 const KERNEL_POLICY_HOOK      = Ref{Any}(nothing)
+
+# the keywords to compile a kernel with, from those of the caller
+function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
+    policy = KERNEL_POLICY_HOOK[]
+    policy === nothing && return kw
+    chosen = policy(source, kw)
+    get(kw, :maxregs, nothing) === nothing && RAISE_REGISTER_LIMIT[] || return chosen
+    return merge((; raise_maxregs=true), chosen)
+end
+
+"""
+    CUDACore.KERNEL_CACHE
+
+Optional cache of compiled kernels that outlives the session, or `nothing` (the default). It is
+used when a kernel is in neither Julia's code cache nor a package image, and never while
+precompiling. A cache is a named tuple of functions, called with `cufunction_lock` held unless
+noted otherwise:
+
+- `lookup(job) -> Union{Nothing,CUDACompilerResults}`: the results of an earlier compilation of
+  `job`, which then skips code generation. Return the same object for later lookups, as it also
+  holds the kernel handles of this session.
+- `store(job, results)`: keep the results of a compilation. The job may be looked up again.
+- `assemble(f, job, asm, needs_cudadevrt) -> Vector{UInt8}`: the image for the PTX code `asm`,
+  calling `f()` to run `ptxas` and `nvlink`. Called without the lock.
+"""
+const KERNEL_CACHE = Ref{Any}(nothing)
+
+active_kernel_cache() =
+    ccall(:jl_generating_output, Cint, ()) == 1 ? nothing : KERNEL_CACHE[]
 
 const CUDACompilerConfig = CompilerConfig{PTXCompilerTarget, CUDACompilerParams}
 const AnyCUDAJob = CompilerJob{PTXCompilerTarget, <:AbstractCUDACompilerParams}
@@ -153,7 +231,16 @@ GPUCompiler.method_table(@nospecialize(job::AnyCUDAJob)) = method_table
 # report their exceptions through our `device_throw`, and of the `Rational` comparisons that
 # compute with `Int128` (whose division NVPTX lacks, #2681)
 GPUCompiler.method_tables(@nospecialize(job::AnyCUDAJob)) =
-    (method_table, GPUToolbox.Overlays.throw_overrides, GPUToolbox.Overlays.int128_overrides)
+    (optional_method_tables(job.config.target)..., method_table,
+     GPUToolbox.Overlays.throw_overrides, GPUToolbox.Overlays.int128_overrides)
+
+# overrides that a target can turn off
+function optional_method_tables(target::PTXCompilerTarget)
+    tables = Core.MethodTable[]
+    GPUCompiler.is_enabled(target, "F76") && push!(tables, accurate_math)
+    GPUCompiler.is_enabled(target, "F18") && push!(tables, branchless_math)
+    return tables
+end
 
 GPUCompiler.kernel_state_type(job::AnyCUDAJob) = KernelState
 
@@ -300,6 +387,7 @@ const compiler_config_lock = ReentrantLock()
 function compiler_config(dev; kwargs...)
     # (as a `NamedTuple`: hashing the `Pairs` boxes each value, on every launch)
     h = hash(dev, hash(values(kwargs)))
+    h = hash(SWITCHES[], h)
     Base.@lock compiler_config_lock begin
         get!(_compiler_configs, h) do
             _compiler_config(dev; kwargs...)
@@ -369,6 +457,8 @@ end
                                          alias_invariant::Bool=false,
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
+                                         argument_bounds::ArgumentBounds=ArgumentBounds(),
+                                         raise_maxregs::Bool=false,
                                          clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
@@ -475,7 +565,7 @@ end
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant,
                                   alias_streaming_mask=UInt64(alias_streaming_mask),
-                                  alias_l2_256b)
+                                  alias_l2_256b, argument_bounds, raise_maxregs)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
@@ -657,6 +747,49 @@ end
               $(join(lines, '\n'))""" _group=:CUDA
 end
 
+# run `ptxas` on PTX code. returns the file with the machine code, and what `ptxas` reported.
+function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
+    # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
+    ptx_input = tempname(cleanup=false) * ".ptx"
+    ptxas_output = tempname(cleanup=false) * ".cubin"
+    write(ptx_input, asm)
+
+    # we could use the driver's embedded JIT compiler, but that has several disadvantages:
+    # 1. fixes and improvements are slower to arrive, by using `ptxas` we only need to
+    #    upgrade the toolkit to get a newer compiler;
+    # 2. version checking is simpler, we otherwise need to use NVML to query the driver
+    #    version, which is hard to correlate to PTX JIT improvements;
+    # 3. if we want to be able to use newer (minor upgrades) of the CUDA toolkit on an
+    #    older driver, we should use the newer compiler to ensure compatibility.
+    ptxas_opts = [
+        options...,
+        "--verbose",
+        "--gpu-name", cpu_name(job.config.params.sm),
+        "--output-file", ptxas_output,
+        job.config.params.ptxas_flags...,
+        ptx_input
+    ]
+    proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()::Cmd) $ptxas_opts`)
+    if !success(proc)
+        reason = proc.termsignal > 0 ? "ptxas received signal $(proc.termsignal)" :
+                                       "ptxas exited with code $(proc.exitcode)"
+        msg = "Failed to compile PTX code ($reason)"
+        msg *= "\nInvocation arguments: $(join(ptxas_opts, ' '))"
+        if !isempty(log)
+            msg *= "\n" * log
+        end
+        msg *= "\nIf you think this is a bug, please file an issue and attach $(ptx_input)"
+        if parse(Bool, get(ENV, "BUILDKITE", "false"))
+            run(`buildkite-agent artifact upload $(ptx_input)`)
+        end
+        error(msg)
+    elseif !isempty(log)
+        @debug "PTX compiler log:\n" * log _group=:CUDA
+    end
+    rm(ptx_input)
+    return ptxas_output, log
+end
+
 # assemble PTX code into a cubin, linking the device runtime if needed. this only runs
 # external tools on private temporary files, so it does not need `cufunction_lock`.
 function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt::Bool)
@@ -677,43 +810,15 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
         push!(ptxas_opts, "--compile-only")
     end
 
-    # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
-    ptx_input = tempname(cleanup=false) * ".ptx"
-    ptxas_output = tempname(cleanup=false) * ".cubin"
-    write(ptx_input, asm)
-
-    # we could use the driver's embedded JIT compiler, but that has several disadvantages:
-    # 1. fixes and improvements are slower to arrive, by using `ptxas` we only need to
-    #    upgrade the toolkit to get a newer compiler;
-    # 2. version checking is simpler, we otherwise need to use NVML to query the driver
-    #    version, which is hard to correlate to PTX JIT improvements;
-    # 3. if we want to be able to use newer (minor upgrades) of the CUDA toolkit on an
-    #    older driver, we should use the newer compiler to ensure compatibility.
-    append!(ptxas_opts, [
-        "--verbose",
-        "--gpu-name", arch,
-        "--output-file", ptxas_output,
-        job.config.params.ptxas_flags...,
-        ptx_input
-    ])
-    proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()::Cmd) $ptxas_opts`)
-    if !success(proc)
-        reason = proc.termsignal > 0 ? "ptxas received signal $(proc.termsignal)" :
-                                       "ptxas exited with code $(proc.exitcode)"
-        msg = "Failed to compile PTX code ($reason)"
-        msg *= "\nInvocation arguments: $(join(ptxas_opts, ' '))"
-        if !isempty(log)
-            msg *= "\n" * log
-        end
-        msg *= "\nIf you think this is a bug, please file an issue and attach $(ptx_input)"
-        if parse(Bool, get(ENV, "BUILDKITE", "false"))
-            run(`buildkite-agent artifact upload $(ptx_input)`)
-        end
-        error(msg)
-    elseif !isempty(log)
-        @debug "PTX compiler log:\n" * log _group=:CUDA
+    ptxas_output, log = run_ptxas(job, asm, ptxas_opts)
+    limit = job.config.params.raise_maxregs ? job.config.target.maxregs : nothing
+    while limit !== nothing
+        limit = raised_register_limit(job.config.params.sm, limit, asm, log)
+        limit === nothing && break
+        rm(ptxas_output)
+        asm = with_register_limit(asm, limit)
+        ptxas_output, log = run_ptxas(job, asm, ptxas_opts)
     end
-    rm(ptx_input)
 
     # link device libraries, if necessary
     #
@@ -822,6 +927,11 @@ end
         if res !== nothing && res.image !== nothing
             return res
         end
+        cache = active_kernel_cache()
+        if cache !== nothing
+            res = cache.lookup(job)::Union{Nothing,CUDACompilerResults}
+            res === nothing || return res
+        end
         assembled = get(assembling_jobs, job, nothing)
         assembled === nothing && return compile_and_store(job)
         # the other task may fail, in which case we compile the job ourselves
@@ -839,9 +949,12 @@ end
     try
         # when the lock is held reentrantly, this keeps it held and assembles under it
         unlock(cufunction_lock)
+        cache = active_kernel_cache()
         t0 = time_ns()
         image = try
-            assemble(job, ptx.asm, ptx.needs_cudadevrt)
+            run_tools() = assemble(job, ptx.asm, ptx.needs_cudadevrt)
+            cache === nothing ? run_tools() :
+                cache.assemble(run_tools, job, ptx.asm, ptx.needs_cudadevrt)::Vector{UInt8}
         finally
             # (not counting the wait for the lock)
             compile_time += time_ns() - t0
@@ -861,6 +974,7 @@ end
         res.param_spill = plan === nothing || isempty(plan.spilled) ? nothing : plan
         res.param_spill === nothing || log_param_spill(job, res.param_spill)
         res.image = image
+        cache === nothing || cache.store(job, res)
         return res
     finally
         delete!(assembling_jobs, job)
