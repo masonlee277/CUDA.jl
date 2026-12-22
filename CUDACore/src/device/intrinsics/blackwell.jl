@@ -318,23 +318,23 @@ end
 
 @device_function @inline function spill_x4!(slot::TMEMScratchSlot, col_offset::Int32,
                                             v0::Float32, v1::Float32, v2::Float32, v3::Float32)
-    tmem_st_x4!(slot.base_taddr + UInt32(col_offset), v0, v1, v2, v3)
+    tmem_st_x4!(slot.base_taddr + col_offset % UInt32, v0, v1, v2, v3)
     return nothing
 end
 
 @device_function @inline function spill_x8!(slot::TMEMScratchSlot, col_offset::Int32,
                                             v0::Float32, v1::Float32, v2::Float32, v3::Float32,
                                             v4::Float32, v5::Float32, v6::Float32, v7::Float32)
-    tmem_st_x8!(slot.base_taddr + UInt32(col_offset), v0, v1, v2, v3, v4, v5, v6, v7)
+    tmem_st_x8!(slot.base_taddr + col_offset % UInt32, v0, v1, v2, v3, v4, v5, v6, v7)
     return nothing
 end
 
 @device_function @inline function reload_x4(slot::TMEMScratchSlot, col_offset::Int32)::NTuple{4, Float32}
-    return tmem_ld_x4(slot.base_taddr + UInt32(col_offset))
+    return tmem_ld_x4(slot.base_taddr + col_offset % UInt32)
 end
 
 @device_function @inline function reload_x8(slot::TMEMScratchSlot, col_offset::Int32)::NTuple{8, Float32}
-    return tmem_ld_x8(slot.base_taddr + UInt32(col_offset))
+    return tmem_ld_x8(slot.base_taddr + col_offset % UInt32)
 end
 
 # Load eight columns at each address, then wait for all loads. `tcgen05.ld` does not write its registers until
@@ -364,6 +364,7 @@ end
     arguments = [:(addresses[$n]) for n in 1:N]
     results = [Expr(:tuple, (:(reinterpret(Float32, words[$(8(n - 1) + r)])) for r in 1:8)...) for n in 1:N]
     return quote
+        Base.@_inline_meta
         require_sm_100a_or_f()
         words = Base.llvmcall(($ir, "entry"), NTuple{$words, UInt32}, Tuple{$(Base.fill(UInt32, N)...)}, $(arguments...))
         return ($(results...),)
@@ -377,7 +378,7 @@ The eight columns of `slot` from each offset on, as an `NTuple{N, NTuple{8, Floa
 one offset, this one waits for the loads, so the values can be used right away.
 """
 @device_function @inline reload_x8(slot::TMEMScratchSlot, column_offsets::NTuple{N, Int32}) where N =
-    tmem_ld_x8_wait(map(offset -> slot.base_taddr + (offset % UInt32), column_offsets))
+    tmem_ld_x8_wait(map(offset -> (@inline; slot.base_taddr + offset % UInt32), column_offsets))
 
 @device_function @inline function free_tmem_scratch!(slot::TMEMScratchSlot{Cols}) where {Cols}
     sync_threads()
