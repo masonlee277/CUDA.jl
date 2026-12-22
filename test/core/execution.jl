@@ -2219,7 +2219,11 @@ CUDACore.pointer_displacement(x::CopyStride) = x.bytes
     @test kernel.argument_bounds === ArgumentBounds(31, true)
     kernel(y, x, 0, 16; threads=32)
     @test Array(y) == [zeros(16); 17:32]
-    kernel(y, x, 2^31, 2^31 - 1; threads=32)
+    compiled = Any[]
+    GPUCompiler.with_compile_hook(job -> push!(compiled, job.config.params.argument_bounds)) do
+        kernel(y, x, 2^31, 2^31 - 1; threads=32)
+    end
+    @test unique(compiled) == [ArgumentBounds(31, false)]
     @test Array(y) == 1:32
 end
 
