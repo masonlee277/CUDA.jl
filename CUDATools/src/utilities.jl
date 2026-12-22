@@ -78,9 +78,6 @@ function versioninfo(io::IO=stdout)
     ka === nothing || println(io, "- KernelAbstractions: $(Base.pkgversion(ka))")
     println(io)
 
-    passes = CUDACore.GPUCompiler.enabled_passes[]
-    isempty(passes) || println(io, "Compiler passes of other packages: ", replace(passes, "," => ", "), "\n")
-
     println(io, "Toolchain:")
     println(io, "- Julia: $VERSION")
     println(io, "- LLVM: $(LLVM.version())")
