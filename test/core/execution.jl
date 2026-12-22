@@ -2683,7 +2683,7 @@ end
         @eval function Adapt.adapt_structure(to::CUDACore.KernelAdaptor, x::BarePointerHostArray)
             dev = Adapt.adapt(to, x.data)
             start, stop = CUDACore.alias_extent(dev)
-            return CUDACore.HostAliasedArg(BarePointerArray(dev.ptr), start, stop, false, (1:length(dev),))
+            return CUDACore.HostAliasedArg(BarePointerArray(dev.ptr), CUDACore.AliasExtent(start, stop, (1:length(dev),)))
         end
 
         Base.invokelatest() do
