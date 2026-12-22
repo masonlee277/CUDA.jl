@@ -888,8 +888,8 @@ function cudacall_spilled(f::CuFunction, types::Type, args::Tuple,
 end
 
 # launch `f` with the packed parameters `params`, after replacing the spilled ones with a
-# pointer to a copy in device memory. returns the range of addresses of these copies. kept out
-# of line and not specialized, as this doesn't depend on the argument types.
+# pointer to a copy in device memory. kept out of line and not specialized, as this doesn't
+# depend on the argument types.
 @noinline function launch_spilled(f::CuFunction, params::Ptr{Ptr{Cvoid}}, nparams::Int,
                                   plan::GPUCompiler.ParamSpillPlan, @nospecialize(slots::Tuple);
                                   stream::CuStream=stream(), kwargs...)
@@ -919,7 +919,6 @@ end
 
     check_owned(stream)
     buf = pool_alloc(DeviceMemory, nbytes, (; active_state()..., stream))
-    start = UInt(convert(CuPtr{UInt8}, buf.mem))
     try
         with_ordered_managed((buf,); stream) do
             base = convert(CuPtr{UInt8}, buf.mem)
@@ -946,7 +945,7 @@ end
     finally
         pool_free(buf)
     end
-    return (start, start + UInt(nbytes))
+    return
 end
 
 
@@ -1014,9 +1013,7 @@ end
             kernel = respecialize(kernel, key, smask, bounds, get(kwargs, :threads, 1))
         end
     end
-    copies = launch_converted(kernel, arguments; kwargs...)
-    active_captures[] == 0 || record_launch!(kernel, arguments, copies; kwargs...)
-    return
+    launch_converted(kernel, arguments; kwargs...)
 end
 
 struct RespecializeKey{K<:AliasKey}
@@ -1271,7 +1268,6 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
                                     respecialize_maxthreads(fun, respecialize_kw))
         end
         fun = link_kernel(res.image::Vector{UInt8}, res.entry::String, res.relocations)
-        fun.accesses = res.accesses
         record_link!()
         exception_info, exception_sites = create_exceptions!(fun.mod, res.exception_sites)
         state = KernelState(exception_info, exception_sites, UInt32(0))
