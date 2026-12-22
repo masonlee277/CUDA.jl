@@ -916,7 +916,8 @@ end
 
 Returns the nodes that operations depending on the conditional node should depend on. The
 number of times that the operations executed isn't known to the CPU: have a kernel count, if
-necessary. This functionality requires CUDA 12.4 or higher.
+necessary. A graph with a conditional node can only be instantiated once at a time. This
+functionality requires CUDA 12.4 or higher.
 """
 capture_if!, capture_while!
 

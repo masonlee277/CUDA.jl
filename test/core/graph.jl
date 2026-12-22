@@ -1028,6 +1028,22 @@ end
     @test indirect === nothing
     @test copy.reads == [range(a)] && copy.writes == copy.overwrites == [range(b)]
     @test isempty(set.reads) && set.writes == set.overwrites == [range(c)]
+
+    # copies of a kernel use the same memory, until the GPU can change their arguments
+    if CUDA.driver_version() >= v"12.4"
+        source = capture(() -> (@cuda threads=4 copy_kernel(a, b)))
+        body = Ref{CuGraphNode}()
+        graph = CuGraph()
+        capture_if!(graph, CuGraphCondition(graph)) do branch
+            _, copies = CUDACore.copy_operations!(branch, source)
+            body[] = only(values(copies))
+        end
+        conditional = only(CUDACore.nodes(graph))
+        @test CUDACore.memory_accesses(conditional) === nothing
+        @test CUDACore.memory_accesses(body[]).writes == [range(a)]
+        CUDACore.device_node(body[])
+        @test CUDACore.memory_accesses(body[]) === nothing
+    end
 end
 
 @testset "rewriting dependencies" begin
