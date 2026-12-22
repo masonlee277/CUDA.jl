@@ -346,8 +346,8 @@ end
         "tcgen05.ld.sync.aligned.32x32b.x8.b32 {$registers}, [\$$(words + n - 1)];"
     end
     assembly = join(loads, " ") * " tcgen05.wait::ld.sync.aligned;"
-    constraints = join([fill("=r", words); fill("r", N); "~{memory}"], ",")
-    registers = "{" * join(fill("i32", words), ", ") * "}"
+    constraints = join([Base.fill("=r", words); Base.fill("r", N); "~{memory}"], ",")
+    registers = "{" * join(Base.fill("i32", words), ", ") * "}"
     inputs = join(["i32 %a$n" for n in 1:N], ", ")
     copies = map(0:(words - 1)) do r
         "%v$r = extractvalue $registers %loaded, $r\n" *
@@ -365,7 +365,7 @@ end
     results = [Expr(:tuple, (:(reinterpret(Float32, words[$(8(n - 1) + r)])) for r in 1:8)...) for n in 1:N]
     return quote
         require_sm_100a_or_f()
-        words = Base.llvmcall(($ir, "entry"), NTuple{$words, UInt32}, Tuple{$(fill(UInt32, N)...)}, $(arguments...))
+        words = Base.llvmcall(($ir, "entry"), NTuple{$words, UInt32}, Tuple{$(Base.fill(UInt32, N)...)}, $(arguments...))
         return ($(results...),)
     end
 end
