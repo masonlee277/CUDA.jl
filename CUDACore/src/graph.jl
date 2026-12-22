@@ -13,8 +13,8 @@
 # usual synchronization between tasks keeps working, and so that releasing memory is ordered
 # after the last launch of the graph.
 
-export CuGraph, CuGraphExec, CuGraphNode, capture, capture!, instantiate, launch, update,
-       update!, upload, @captured
+export CuGraph, CuGraphCondition, CuGraphExec, CuGraphNode, capture, capture!, capture_while!,
+       instantiate, launch, update, update!, upload, @captured
 @public nodes
 
 
@@ -564,10 +564,11 @@ function discard_capture(graph::Union{Nothing,CuGraph}, capture::CaptureState,
     return
 end
 
-# the graph now uses the memory that was used by the captured operations
-function adopt!(graph::CuGraph, capture::CaptureState)
+# the graph now uses the memory that was used by the captured operations, or by the body of
+# one of its loops
+function adopt!(graph::CuGraph, source::Union{CaptureState,CuGraph})
     @lock graph.lock begin
-        for managed in capture.memory
+        for managed in source.memory
             if managed in graph.memory
                 unlease!(managed)
             else
@@ -706,6 +707,81 @@ function capture!(f::Function, graph::CuGraph; after::AbstractVector{CuGraphNode
         capture_stream(f, graph, deps; mode, throw_error=true, stream)
     end
     return CuGraphNode[CuGraphNode(node, graph) for node in frontier]
+end
+
+"""
+    CuGraphCondition(graph::CuGraph, [initial::Bool])
+
+The condition of a loop in `graph`, see [`capture_while!`](@ref). Pass it to the kernels of
+the graph that decide whether to continue, which set it with [`set_condition!`](@ref). If
+`initial` is given, every launch of the graph starts with that value.
+
+This functionality requires CUDA 12.4 or higher.
+"""
+function CuGraphCondition(graph::CuGraph, initial::Union{Nothing,Bool}=nothing)
+    driver_version() >= v"12.4" || error("Conditions in graphs require CUDA 12.4 or higher")
+    handle = Ref{CUgraphConditionalHandle}()
+    flags = initial === nothing ? 0 : CU_GRAPH_COND_ASSIGN_DEFAULT
+    @lock graph.lock cuGraphConditionalHandleCreate(handle, graph, graph.ctx.handle,
+                                                    something(initial, false), flags)
+    return CuGraphCondition(handle[])
+end
+
+"""
+    capture_while!(f, graph::CuGraph, condition::CuGraphCondition; after=CuGraphNode[],
+                   mode=STREAM_CAPTURE_MODE_RELAXED)
+
+Add a loop to an existing graph, whose body consists of the GPU operations that `f` performs
+(see [`capture!`](@ref)). The body is executed for as long as `condition` holds, which is
+tested before every iteration. The loop runs on the GPU, without involving the CPU:
+
+```julia
+graph = CuGraph()
+condition = CuGraphCondition(graph, true)
+capture_while!(graph, condition) do
+    x .= x ./ 2
+    @cuda continue_while_large(condition, x)    # calls `CUDA.set_condition!`
+end
+```
+
+Returns the node of the loop. The body can only contain kernel launches, and copies and fills
+of memory that the GPU can access. A graph with a loop can only be instantiated once at a time.
+
+This functionality requires CUDA 12.4 or higher.
+"""
+function capture_while!(f::Function, graph::CuGraph, condition::CuGraphCondition;
+                        after::AbstractVector{CuGraphNode}=CuGraphNode[],
+                        mode::CUstreamCaptureMode=STREAM_CAPTURE_MODE_RELAXED)
+    graph.owned ||
+        throw(ArgumentError("Cannot capture into a graph that CUDA.jl doesn't own, as it couldn't keep the memory used by the captured operations alive"))
+    all(node -> node.graph === graph, after) ||
+        throw(ArgumentError("Dependencies need to be nodes of the same graph"))
+    deps = CUgraphNode[node.handle for node in after]
+    @lock graph.lock context!(graph.ctx) do
+        node, handle = add_while_node(graph, condition, deps)
+        body = unsafe_wrap(CuGraph, handle; ctx=graph.ctx)
+        try
+            capture_stream(f, body, CUgraphNode[]; mode, throw_error=true)
+        finally
+            adopt!(graph, body)
+        end
+        return CuGraphNode(node, graph)
+    end
+end
+
+# add a loop with an empty body, returning its node and its body, which the graph owns
+function add_while_node(graph::CuGraph, condition::CuGraphCondition, deps::Vector{CUgraphNode})
+    node = Ref{CUgraphNode}()
+    params = Ref(CUgraphNodeParams(ntuple(Returns(0x00), Val(sizeof(CUgraphNodeParams)))))
+    GC.@preserve params begin
+        ptr = Base.unsafe_convert(Ptr{CUgraphNodeParams}, params)
+        ptr.type = CU_GRAPH_NODE_TYPE_CONDITIONAL
+        ptr.conditional = CUDA_CONDITIONAL_NODE_PARAMS(condition.handle, CU_GRAPH_COND_TYPE_WHILE,
+                                                       1, C_NULL, graph.ctx.handle)
+        cuGraphAddNode_v2(node, graph, deps, C_NULL, length(deps), params)
+        body = unsafe_load(unsafe_load(ptr.conditional).phGraph_out)
+    end
+    return node[], body
 end
 
 

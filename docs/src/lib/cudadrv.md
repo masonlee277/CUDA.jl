@@ -281,6 +281,9 @@ See the [Graphs](@ref UsageGraphs) section of the manual for an introduction.
 ```@docs
 capture
 capture!
+capture_while!
+CuGraphCondition
+CUDA.set_condition!
 CuGraph
 CuGraphNode
 instantiate

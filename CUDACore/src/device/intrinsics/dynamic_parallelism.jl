@@ -116,3 +116,17 @@ end
 ## synchronization
 
 @device_override device_synchronize() = @check_status cudaDeviceSynchronize()
+
+
+## conditional graph nodes
+
+@public set_condition!
+
+"""
+    set_condition!(condition::CuGraphCondition, value::Bool)
+
+Set the condition of a loop in a graph from a kernel of that graph, see
+[`capture_while!`](@ref). Only one thread may set it at a time.
+"""
+@device_function set_condition!(condition::CuGraphCondition, value::Bool) =
+    cudaGraphSetConditional(condition.handle, UInt32(value))

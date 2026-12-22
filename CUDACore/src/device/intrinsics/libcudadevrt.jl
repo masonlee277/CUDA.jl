@@ -3,7 +3,7 @@
 
 # Not fully automated, since Clang.jl can't handle the `extern "C"`, and we
 # change the `ccall` invocation to refer to a manually-provided library (`extern ...`).
-# Only the entry points used by the dynamic parallelism support are wrapped.
+# Only the entry points used by dynamic parallelism and conditional graph nodes are wrapped.
 
 @device_functions begin
 function cudaDeviceSynchronize()
@@ -48,5 +48,11 @@ function cudaLaunchDeviceV2(parameterBuffer, stream)
     ccall("extern cudaLaunchDeviceV2", llvmcall, cudaError_t,
         (Ptr{Cvoid}, cudaStream_t),
         parameterBuffer, stream)
+end
+
+function cudaGraphSetConditional(handle, value)
+    ccall("extern cudaGraphSetConditional", llvmcall, Cvoid,
+        (CUgraphConditionalHandle, UInt32),
+        handle, value)
 end
 end

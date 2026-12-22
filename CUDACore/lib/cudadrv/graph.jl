@@ -35,6 +35,11 @@ Return whether a stream is being captured into a graph.
     return status[] != STREAM_CAPTURE_STATUS_NONE
 end
 
+# the condition of a loop in a graph (see `capture_while!`), which is also used on the device
+struct CuGraphCondition
+    handle::CUgraphConditionalHandle
+end
+
 # the number of captures in progress using `capture`. many operations need to behave
 # differently while capturing, e.g., by not releasing memory, but checking for that on
 # every operation would be too expensive. captures started directly through the driver API
