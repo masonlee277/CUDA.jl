@@ -388,7 +388,7 @@ end
 # pinning it again. pinned memory can't be swapped out, so don't keep most of it either.
 host_pool_threshold() = if haskey(ENV, "JULIA_CUDA_HOST_POOL_THRESHOLD")
   UInt64(parse_limit(ENV["JULIA_CUDA_HOST_POOL_THRESHOLD"]))
-elseif infra_disabled("F90")
+elseif !GPUCompiler.is_enabled("F90")
   UInt64(0)
 else
   UInt64(Sys.total_memory() ÷ 4)

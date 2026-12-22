@@ -1056,7 +1056,7 @@ end
 function memcpy3d_view_layout(dest::AbstractArray{T,N}, src::AbstractArray{T,N},
                               view::StridedSubCuArray{T,N}) where {T,N}
     isbitstype(T) && !in_capture(stream()) || return nothing
-    infra_disabled("F90") && return nothing
+    GPUCompiler.is_enabled("F90") || return nothing
     size(dest) == size(src) || return nothing
     parentindices(view) isa Tuple{Vararg{Union{Integer,AbstractRange{<:Integer}}}} ||
         return nothing
