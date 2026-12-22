@@ -67,13 +67,6 @@ CUDABackend(prefer_blocks, always_inline, fastmath, rdc) =
 KI.get_backend(::CuArray) = CUDABackend()
 KI.synchronize(::CUDABackend) = synchronize()
 
-# a stream executes its operations in order, except those that are captured into a graph, which
-# execute when the graph is launched
-function GPUArrays.scratch_queue(::CUDABackend)
-    queue = stream()
-    return is_capturing(queue) ? nothing : queue
-end
-
 KI.functional(::CUDABackend) = CUDACore.functional()
 
 KI.supports_unified(::CUDABackend) = true
