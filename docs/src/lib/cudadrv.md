@@ -283,13 +283,6 @@ capture
 capture!
 CuGraph
 CuGraphNode
-CuGraphCondition
-capture_if!
-capture_while!
-set_condition!
-CUDACore.copy_operations!
-CUDACore.device_node
-set_argument!
 instantiate
 CuGraphExec
 launch(::CuGraphExec)

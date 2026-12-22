@@ -605,15 +605,6 @@ end
         expected = CUDACore.driver_version() >= v"11.8" ? CuError : ErrorException
         @test_throws expected @cuda threads=64 blocks=2 clustersize=2 dummy()
     end
-
-    # these only matter to launches of clusters
-    @cuda cluster_scheduling=:spread nonportable_clusters=true dummy()
-    @test_throws "cluster_scheduling" @cuda cluster_scheduling=:dense dummy()
-    if CUDA.capability(device()) >= v"9.0"
-        @cuda threads=64 blocks=2 clustersize=2 cluster_scheduling=:load_balancing dummy()
-        @cuda threads=64 blocks=2 clustersize=2 cluster_scheduling=:spread dummy()
-        @cuda threads=64 blocks=16 clustersize=16 nonportable_clusters=true dummy()
-    end
 end
 
 @testset "programmatic dependent launch" begin
@@ -651,7 +642,7 @@ end
             kernel = @cuda launch=false consumer!(output, input)
             @cuda dummy()
             kernel(output, input; cooperative=true, dependent=true,
-                   threads=64, blocks=2, clustersize=2, cluster_scheduling=:spread)
+                   threads=64, blocks=2, clustersize=2)
             synchronize()
         end
     else

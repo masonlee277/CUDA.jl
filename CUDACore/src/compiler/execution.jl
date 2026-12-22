@@ -351,10 +351,9 @@ const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level,
                          :cold_outline, :math_diet, :dual_scalar_slp, :sparse_warp,
                          :inline_helpers, :target_aware_tm, :llvmgpu_mid_o3,
                          :passes, :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
-const LAUNCH_KWARGS = (:cooperative, :dependent, :blocks, :threads, :clustersize,
-                       :cluster_scheduling, :nonportable_clusters, :shmem, :stream)
-const LAUNCH_ONLY_KWARGS = (:cooperative, :dependent, :blocks, :threads, :cluster_scheduling,
-                            :nonportable_clusters, :shmem, :stream)
+const LAUNCH_KWARGS = (:cooperative, :dependent, :blocks, :threads, :clustersize, :shmem,
+                       :stream)
+const LAUNCH_ONLY_KWARGS = (:cooperative, :dependent, :blocks, :threads, :shmem, :stream)
 
 
 """
@@ -762,9 +761,6 @@ The following keyword arguments are supported:
   or a 1-, 2- or 3-tuple of dimensions (e.g. `clustersize=(2, 2, 2)` for a 3D grid).
   Use [`clusterIdx()`](@ref) and [`clusterDim()`](@ref) to query from within the kernel.
   Only supported on compute capability 9.0 and above. If `clustersize=1`, no clusters are launched.
-- `cluster_scheduling` (default: `:default`) and `nonportable_clusters` (default: `false`): how to
-  distribute clusters over the device, and whether to allow clusters of more than 8 blocks. See
-  [`CUDACore.launch`](@ref).
 - `shmem`(default: `0`): Amount of dynamic shared memory in bytes to allocate per thread block;
   used by [`CuDynamicSharedArray`](@ref).
 - `stream` (default: [`stream()`](@ref)): [`CuStream`](@ref) to launch the kernel on.
@@ -888,8 +884,8 @@ function cudacall_spilled(f::CuFunction, types::Type, args::Tuple,
 end
 
 # launch `f` with the packed parameters `params`, after replacing the spilled ones with a
-# pointer to a copy in device memory. returns the range of addresses of these copies. kept out
-# of line and not specialized, as this doesn't depend on the argument types.
+# pointer to a copy in device memory. kept out of line and not specialized, as this doesn't
+# depend on the argument types.
 @noinline function launch_spilled(f::CuFunction, params::Ptr{Ptr{Cvoid}}, nparams::Int,
                                   plan::GPUCompiler.ParamSpillPlan, @nospecialize(slots::Tuple);
                                   stream::CuStream=stream(), kwargs...)
@@ -919,7 +915,6 @@ end
 
     check_owned(stream)
     buf = pool_alloc(DeviceMemory, nbytes, (; active_state()..., stream))
-    start = UInt(convert(CuPtr{UInt8}, buf.mem))
     try
         with_ordered_managed((buf,); stream) do
             base = convert(CuPtr{UInt8}, buf.mem)
@@ -946,7 +941,7 @@ end
     finally
         pool_free(buf)
     end
-    return (start, start + UInt(nbytes))
+    return
 end
 
 
@@ -1014,9 +1009,7 @@ end
             kernel = respecialize(kernel, key, smask, bounds, get(kwargs, :threads, 1))
         end
     end
-    copies = launch_converted(kernel, arguments; kwargs...)
-    active_captures[] == 0 || record_launch!(kernel, arguments, copies; kwargs...)
-    return
+    launch_converted(kernel, arguments; kwargs...)
 end
 
 struct RespecializeKey{K<:AliasKey}
@@ -1271,7 +1264,6 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
                                     respecialize_maxthreads(fun, respecialize_kw))
         end
         fun = link_kernel(res.image::Vector{UInt8}, res.entry::String, res.relocations)
-        fun.accesses = res.accesses
         record_link!()
         exception_info, exception_sites = create_exceptions!(fun.mod, res.exception_sites)
         state = KernelState(exception_info, exception_sites, UInt32(0))
