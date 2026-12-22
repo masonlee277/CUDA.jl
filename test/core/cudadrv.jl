@@ -1118,6 +1118,13 @@ let count = CUDACore.locality_domain_count(dev)
         end
         CUDA.unsafe_destroy!(pool4)
     end
+
+    if CUDA.driver_version() >= v"13.0"
+        parts = CUDACore.split_by_locality_domain(dev)
+        @test length(parts) == count
+        @test sum(part -> Int(part.sm.smCount), parts) <= CUDACore.sm_partition_granularity(dev).sm_count
+        @test count == 1 || [part.sm.localityDomainId for part in parts] == 0:count-1
+    end
 end
 
 # the pools that the driver returns aren't owned by CUDA.jl

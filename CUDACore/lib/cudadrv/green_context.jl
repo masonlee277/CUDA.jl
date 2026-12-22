@@ -2,7 +2,8 @@
 
 export CuGreenContext, split_sm_resources, auto_sm_split
 @public sm_resource, sm_count, sm_partition_granularity, split_green_contexts, predict_green_ctx_overlap,
-        workqueue_config_resource, WORKQUEUE_SCOPE_DEVICE_CTX, WORKQUEUE_SCOPE_GREEN_CTX_BALANCED
+        split_by_locality_domain, workqueue_config_resource, WORKQUEUE_SCOPE_DEVICE_CTX,
+        WORKQUEUE_SCOPE_GREEN_CTX_BALANCED
 
 @enum_without_prefix visibility=:public CUgreenCtxCreate_flags CU_
 @enum_without_prefix visibility=:public CUdevSmResourceSplitByCount_flags CU_
@@ -48,6 +49,26 @@ function sm_partition_granularity(dev::CuDevice=device(); flags::Integer=0)
     gran = max(gran, 1)
     return (; sm_count=total, min_partition_size=min_part,
               coscheduled_alignment=cosched, granularity=gran)
+end
+
+"""
+    split_by_locality_domain([dev::CuDevice]) -> Vector{CUdevResource}
+
+Split the SMs of `dev` into those of each of its [`locality_domain_count`](@ref) domains. Memory
+of the same domain is close to them (see [`localized_memory_pool`](@ref)).
+"""
+function split_by_locality_domain(dev::CuDevice=device())
+    input = sm_resource(dev)
+    count = locality_domain_count(dev)
+    count == 1 && return [input]
+    # an SM count of 0 asks for all that there are
+    params = map(0:count-1) do domain
+        CU_DEV_SM_RESOURCE_GROUP_PARAMS(0, 0, 0, CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID, domain,
+                                        ntuple(_ -> Cuint(0), Val(11)))
+    end
+    results = Base.fill(_zero_dev_resource(), count)
+    cuDevSmResourceSplit(results, Cuint(count), Ref(input), Ref(_zero_dev_resource()), Cuint(0), params)
+    return results
 end
 
 """
