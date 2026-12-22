@@ -100,7 +100,8 @@ end
 
 # the bytes `[start, stop)` a device array covers, including the selector bytes of
 # isbits-union arrays. custom device-array types extending `alias_pointer_offset` must
-# also define `alias_extent(a) -> Tuple{UInt,UInt}`.
+# also define `alias_extent(a) -> Union{Tuple{UInt,UInt},Nothing}`. an array that doesn't know
+# its extent (`nothing`) may overlap every other one, so the launch gets no alias information.
 @inline function alias_extent(a::CuDeviceArray{T}) where {T}
     start = UInt(a.ptr)
     nbytes = Base.isbitsunion(T) ? a.maxsize + a.len : a.len * aligned_sizeof(T)
@@ -291,7 +292,9 @@ end
 @inline function _push_alias_extents!(starts::Vector{UInt}, stops::Vector{UInt}, x::T, limit::Int) where {T}
     if alias_pointer_offset(T) !== nothing
         length(starts) >= limit && return false
-        s, e = alias_extent(x)
+        extent = alias_extent(x)
+        extent === nothing && return false
+        s, e = extent
         push!(starts, s)
         push!(stops, e)
         return true
@@ -430,7 +433,9 @@ end
 
 @inline function _alias_extents(x::T) where {T}
     if alias_pointer_offset(T) !== nothing
-        s, e = alias_extent(x)
+        extent = alias_extent(x)
+        extent === nothing && return nothing
+        s, e = extent
         return (s,), (e,)
     elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
         return _field_alias_extents(x)
