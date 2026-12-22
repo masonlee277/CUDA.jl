@@ -81,8 +81,6 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_l2_256b::Bool = false
     # the magnitude of the integers and array offsets in the arguments
     argument_bounds::ArgumentBounds = ArgumentBounds()
-    # whether a kernel that spills too much gets more registers than `maxregs`
-    raise_maxregs::Bool = false
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -96,7 +94,6 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_l2_256b, h)
     h = hash(params.argument_bounds.reach, h)
     h = hash(params.argument_bounds.small_integers, h)
-    h = hash(params.raise_maxregs, h)
 
     return h
 end
@@ -109,23 +106,8 @@ const SWITCHES = Ref(zero(UInt))
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
-    RAISE_REGISTER_LIMIT[] = GPUCompiler.is_enabled("F101")
     return
 end
-
-"""
-    CUDACore.RAISE_REGISTER_LIMIT
-
-Whether a kernel gets more registers than the compiler policy chose with `maxregs`, if its spills
-would take too much of the L1 cache: more than 5/12 of it, for all warps that run at the same time.
-A limit from the caller always stays as it is.
-
-The threshold lies between two kernels that were measured on a T4 with its 64 KiB. One spills 24 KiB
-with 64 registers, and was 8% slower with 96. The other spills 28 KiB with 72 registers, and was 17%
-faster with 80. For an H100, counting which spills leave the cache by their reuse distance suggests
-that 104 of 256 KiB are fine. That isn't measured.
-"""
-const RAISE_REGISTER_LIMIT = Ref(true)
 
 # Configurable defaults & optional per-kernel compiler policy hook
 const DEFAULT_FTZ             = Ref{Union{Nothing,Bool}}(nothing)
@@ -151,10 +133,7 @@ const KERNEL_POLICY_HOOK      = Ref{Any}(nothing)
 # the keywords to compile a kernel with, from those of the caller
 function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
     policy = KERNEL_POLICY_HOOK[]
-    policy === nothing && return kw
-    chosen = policy(source, kw)
-    get(kw, :maxregs, nothing) === nothing && RAISE_REGISTER_LIMIT[] || return chosen
-    return merge((; raise_maxregs=true), chosen)
+    return policy === nothing ? kw : policy(source, kw)
 end
 
 """
@@ -462,7 +441,6 @@ end
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
                                          argument_bounds::ArgumentBounds=ArgumentBounds(),
-                                         raise_maxregs::Bool=false,
                                          clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
@@ -570,7 +548,7 @@ end
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant,
                                   alias_streaming_mask=UInt64(alias_streaming_mask),
-                                  alias_l2_256b, argument_bounds, raise_maxregs)
+                                  alias_l2_256b, argument_bounds)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
@@ -755,7 +733,7 @@ end
               $(join(lines, '\n'))""" _group=:CUDA
 end
 
-# run `ptxas` on PTX code. returns the file with the machine code, and what `ptxas` reported.
+# run `ptxas` on PTX code. returns the file with the machine code.
 function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
     # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
     ptx_input = tempname(cleanup=false) * ".ptx"
@@ -795,7 +773,7 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
         @debug "PTX compiler log:\n" * log _group=:CUDA
     end
     rm(ptx_input)
-    return ptxas_output, log
+    return ptxas_output
 end
 
 function ptxas_options(@nospecialize(job::CompilerJob), rdc::Bool)
@@ -854,7 +832,7 @@ function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
     params = job.config.params
     key = (asm, options, params.ptxas_flags, cpu_name(params.sm), compiler_version())
     return kept_machine_code(key) do
-        cubin, _ = run_ptxas(job, asm, options)
+        cubin = run_ptxas(job, asm, options)
         try
             read(`$nvdisasm --print-code --print-line-info-ptx $cubin`, String)
         finally
@@ -873,15 +851,7 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     ptxas_opts = ptxas_options(job, rdc)
     nvlink_opts = job.config.debug_level >= 2 ? ["--debug"] : String[]
 
-    ptxas_output, log = run_ptxas(job, asm, ptxas_opts)
-    limit = job.config.params.raise_maxregs ? job.config.target.maxregs : nothing
-    while limit !== nothing
-        limit = raised_register_limit(job.config.params.sm, limit, asm, log)
-        limit === nothing && break
-        rm(ptxas_output)
-        asm = with_register_limit(asm, limit)
-        ptxas_output, log = run_ptxas(job, asm, ptxas_opts)
-    end
+    ptxas_output = run_ptxas(job, asm, ptxas_opts)
 
     # link device libraries, if necessary
     #
