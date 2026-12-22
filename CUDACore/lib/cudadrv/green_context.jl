@@ -1,11 +1,13 @@
 # Green Context management (CUDA 12.4+ spatial SM partitioning)
 
 export CuGreenContext, split_sm_resources, auto_sm_split
-@public sm_resource, sm_count, sm_partition_granularity, split_green_contexts, predict_green_ctx_overlap
+@public sm_resource, sm_count, sm_partition_granularity, split_green_contexts, predict_green_ctx_overlap,
+        workqueue_config_resource, WORKQUEUE_SCOPE_DEVICE_CTX, WORKQUEUE_SCOPE_GREEN_CTX_BALANCED
 
 @enum_without_prefix visibility=:public CUgreenCtxCreate_flags CU_
 @enum_without_prefix visibility=:public CUdevSmResourceSplitByCount_flags CU_
 @enum_without_prefix visibility=:public CUdevResourceType CU_
+@enum_without_prefix visibility=:public CUdevWorkqueueConfigScope CU_
 
 @inline _zero_dev_resource() = CUdevResource(ntuple(_ -> 0x00, Val(144)))
 
@@ -49,6 +51,29 @@ function sm_partition_granularity(dev::CuDevice=device(); flags::Integer=0)
 end
 
 """
+    workqueue_config_resource([dev::CuDevice]; scope=WORKQUEUE_SCOPE_GREEN_CTX_BALANCED,
+                              concurrency=nothing) -> CUdevResource
+
+Describe which hardware queues a green context submits its work to. By default, green contexts
+with this resource use queues that don't overlap, when possible, so that work in one doesn't wait
+for unrelated work in another. `concurrency` is the number of streams expected to be active.
+"""
+function workqueue_config_resource(dev::CuDevice=device();
+                                   scope::CUdevWorkqueueConfigScope=WORKQUEUE_SCOPE_GREEN_CTX_BALANCED,
+                                   concurrency::Union{Nothing,Integer}=nothing)
+    _check_green_ctx_support()
+    res = Ref(_zero_dev_resource())
+    cuDeviceGetDevResource(dev, res, DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG)
+    config = res[].wqConfig
+    GC.@preserve res begin
+        ptr = Base.unsafe_convert(Ptr{CUdevResource}, res)
+        ptr.wqConfig = CUdevWorkqueueConfigResource(
+            config.device, something(concurrency, config.wqConcurrencyLimit), scope)
+    end
+    return res[]
+end
+
+"""
     CuGreenContext(dev::CuDevice, resource::CUdevResource; flags=GREEN_CTX_DEFAULT_STREAM)
     CuGreenContext(resource::CUdevResource; dev=device(), flags=GREEN_CTX_DEFAULT_STREAM)
     CuGreenContext(f::Function, dev::CuDevice, resource::CUdevResource; kwargs...)
@@ -59,6 +84,8 @@ Create a CUDA Green Context provisioning the hardware resources described by `re
 A green context shares the address space and allocations of `dev`'s primary context while
 spatially restricting kernels launched on streams created via `CuStream(gctx)` to its
 provisioned SMs.
+
+Pass a vector to combine SMs with other resources (see [`workqueue_config_resource`](@ref)).
 """
 mutable struct CuGreenContext
     const handle::CUgreenCtx
@@ -67,15 +94,15 @@ mutable struct CuGreenContext
     const ctx::CuContext
     const sm_count::Int
 
-    function CuGreenContext(dev::CuDevice, resource::CUdevResource;
+    function CuGreenContext(dev::CuDevice, resource::Union{CUdevResource,Vector{CUdevResource}};
                             flags::Union{Integer,CUgreenCtxCreate_flags}=GREEN_CTX_DEFAULT_STREAM)
         _check_green_ctx_support()
         # Ensure the primary context is active before creating a green context
         # (avoids repeated primary context bring-up/teardown).
         primary_ctx = context(dev)
-        res_ref = Ref(resource)
+        resources = resource isa Vector ? resource : [resource]
         desc_ref = Ref{CUdevResourceDesc}(C_NULL)
-        cuDevResourceGenerateDesc(desc_ref, res_ref, Cuint(1))
+        cuDevResourceGenerateDesc(desc_ref, resources, Cuint(length(resources)))
 
         handle_ref = Ref{CUgreenCtx}(C_NULL)
         cuGreenCtxCreate(handle_ref, desc_ref[], dev, UInt32(flags))
@@ -92,11 +119,12 @@ mutable struct CuGreenContext
     end
 end
 
-CuGreenContext(resource::CUdevResource; dev::CuDevice=device(),
+CuGreenContext(resource::Union{CUdevResource,Vector{CUdevResource}}; dev::CuDevice=device(),
                flags::Union{Integer,CUgreenCtxCreate_flags}=GREEN_CTX_DEFAULT_STREAM) =
     CuGreenContext(dev, resource; flags)
 
-function CuGreenContext(f::Function, dev::CuDevice, resource::CUdevResource; kwargs...)
+function CuGreenContext(f::Function, dev::CuDevice,
+                        resource::Union{CUdevResource,Vector{CUdevResource}}; kwargs...)
     gctx = CuGreenContext(dev, resource; kwargs...)
     try
         return f(gctx)
