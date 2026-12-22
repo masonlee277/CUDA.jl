@@ -849,6 +849,31 @@ if CUDA.driver_version() >= v"12.3"
     @test length(graph) >= 3
 end
 
+@testset "add_dependency!" begin
+    a = CUDA.zeros(Float32, 4)
+    b = CUDA.zeros(Float32, 4)
+    a .+= 1; b .+= 2; b .= 2 .* a
+    synchronize()
+
+    # without the dependency, nothing orders the write of `a` and the read of it
+    graph = CuGraph()
+    (write_a,) = capture!(() -> (a .+= 1), graph)
+    (read_a,) = capture!(() -> (b .= 2 .* a), graph)
+    CUDACore.add_dependency!(graph, write_a => read_a)
+    launch(instantiate(graph))
+    @test Array(b) == fill(4f0, 4)
+
+    @test_throws CuError CUDACore.add_dependency!(graph, write_a => read_a)    # it exists already
+    @test_throws "same graph" CUDACore.add_dependency!(CuGraph(), write_a => read_a)
+    @test_throws "port" CUDACore.add_dependency!(graph, write_a => read_a; port=:start)
+    if CUDA.driver_version() >= v"12.3"
+        (independent,) = capture!(() -> (b .+= 0), graph; after=[read_a])
+        CUDACore.add_dependency!(graph, write_a => independent; port=:launch_order)
+        launch(instantiate(graph))
+        @test Array(b) == fill(6f0, 4)
+    end
+end
+
 @testset "update!" begin
     a = CUDA.zeros(Int, 4)
     b = CUDA.zeros(Int, 4)
