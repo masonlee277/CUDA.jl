@@ -222,7 +222,7 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
 
     # Fast path 1: Uniform partition counts -> single `cuDevSmResourceSplitByCount` call
     if all(==(first(aligned)), aligned)
-        results = fill(_zero_dev_resource(), N)
+        results = Base.fill(_zero_dev_resource(), N)
         nb_ref = Ref{Cuint}(N)
         cuDevSmResourceSplitByCount(results, nb_ref, input_ref, rem_ref,
                                     UInt32(flags), Cuint(first(aligned)))
@@ -234,7 +234,7 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
     # Fast path 2: 2-way full-device asymmetric split -> single `cuDevSmResourceSplitByCount`
     # splitting off group 1 and assigning the exact disjoint remainder to group 2.
     if N == 2 && aligned[1] + aligned[2] == total_sms
-        first_part = fill(_zero_dev_resource(), 1)
+        first_part = Base.fill(_zero_dev_resource(), 1)
         nb_ref = Ref{Cuint}(1)
         cuDevSmResourceSplitByCount(first_part, nb_ref, input_ref, rem_ref,
                                     UInt32(flags), Cuint(aligned[1]))
@@ -248,7 +248,7 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
     # General asymmetric / partial-device / N>=3 split:
     # CUDA 13.0+ provides structured single-call `cuDevSmResourceSplit`.
     if driver_version() >= v"13.0" && flags == 0
-        results = fill(_zero_dev_resource(), N)
+        results = Base.fill(_zero_dev_resource(), N)
         params = [CU_DEV_SM_RESOURCE_GROUP_PARAMS(
                       Cuint(aligned[i]), Cuint(gran), Cuint(0), Cuint(0), Cuint(0),
                       ntuple(_ -> Cuint(0), Val(11)))
@@ -267,7 +267,7 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
             if i == N && Int(current.sm.smCount) == aligned[i]
                 results[i] = current
             else
-                part = fill(_zero_dev_resource(), 1)
+                part = Base.fill(_zero_dev_resource(), 1)
                 nb_ref = Ref{Cuint}(1)
                 cur_ref = Ref(current)
                 next_rem = Ref(_zero_dev_resource())
