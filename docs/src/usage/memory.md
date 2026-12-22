@@ -232,6 +232,10 @@ The value of these variables can be formatted as a number of bytes, optionally f
 a unit, or as a percentage of the total device memory. Examples: `100M`, `50%`, `1.5GiB`,
 `10000`.
 
+Pinned host memory is also allocated from a pool, when the driver supports CUDA 13. That pool
+keeps up to a quarter of the system's memory pinned for reuse, which you can change by setting
+`JULIA_CUDA_HOST_POOL_THRESHOLD` to a number of bytes, optionally followed by a unit.
+
 
 ### Avoiding GC pressure
 
