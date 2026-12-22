@@ -49,8 +49,9 @@ are launched. If `clustersize > 1` and compute capability is `< 9.0`, an error i
 thread block clusters are not supported.
 
 How clusters are distributed over the device can be controlled with `cluster_scheduling`:
-`:spread` puts the blocks of a cluster on as many SMs as possible, and `:load_balancing` fills
-SMs first. Clusters of more than 8 blocks don't fit every GPU, and are only launched with
+`:spread` puts the blocks of a cluster on as many SMs as possible, `:load_balancing` fills
+SMs first, and `:shared_memory_locality` (on Rubin GPUs) picks SMs with fast access to each
+other's shared memory. Clusters of more than 8 blocks don't fit every GPU, and are only launched with
 `nonportable_clusters=true`.
 
 Setting `dependent=true` marks this as a programmatically dependent launch, allowing it to
@@ -178,7 +179,8 @@ function cluster_scheduling_policy(policy::Symbol)
     policy === :default && return CU_CLUSTER_SCHEDULING_POLICY_DEFAULT
     policy === :spread && return CU_CLUSTER_SCHEDULING_POLICY_SPREAD
     policy === :load_balancing && return CU_CLUSTER_SCHEDULING_POLICY_LOAD_BALANCING
-    throw(ArgumentError("`cluster_scheduling` must be :default, :spread or :load_balancing, got :$policy"))
+    policy === :shared_memory_locality && return CU_CLUSTER_SCHEDULING_POLICY_RUBIN_DSMEM_LOCALITY
+    throw(ArgumentError("`cluster_scheduling` must be :default, :spread, :load_balancing or :shared_memory_locality, got :$policy"))
 end
 
 @noinline function diagnose_launch_failure(f::CuFunction, err; blockdim, threaddim,
