@@ -301,6 +301,8 @@ should hook this function rather than the conversion or launch steps below it.
     kernel_pipeline_tuple(backend, f, launch, args; kwargs...)
 
 @inline function _compile_clustersize(launch_kwargs::NamedTuple)
+    # blocks may be launched in clusters of the preferred size instead
+    get(launch_kwargs, :preferred_clustersize, nothing) === nothing || return nothing
     if haskey(launch_kwargs, :clustersize)
         cs = launch_kwargs.clustersize
         if !(cs isa Bool) && cs !== nothing
@@ -351,9 +353,9 @@ const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level,
                          :cold_outline, :math_diet, :dual_scalar_slp, :sparse_warp,
                          :inline_helpers, :target_aware_tm, :llvmgpu_mid_o3,
                          :passes, :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
-const LAUNCH_KWARGS = (:cooperative, :dependent, :blocks, :threads, :clustersize, :shmem,
-                       :stream)
-const LAUNCH_ONLY_KWARGS = (:cooperative, :dependent, :blocks, :threads, :shmem, :stream)
+const LAUNCH_ONLY_KWARGS = (:cooperative, :dependent, :blocks, :threads, :preferred_clustersize,
+                            :cluster_scheduling, :shared_memory_mode, :shmem, :stream)
+const LAUNCH_KWARGS = (LAUNCH_ONLY_KWARGS..., :clustersize)
 
 
 """
@@ -761,6 +763,12 @@ The following keyword arguments are supported:
   or a 1-, 2- or 3-tuple of dimensions (e.g. `clustersize=(2, 2, 2)` for a 3D grid).
   Use [`clusterIdx()`](@ref) and [`clusterDim()`](@ref) to query from within the kernel.
   Only supported on compute capability 9.0 and above. If `clustersize=1`, no clusters are launched.
+- `preferred_clustersize`: a multiple of `clustersize` to group blocks into where the device has
+  room; see [`launch`](@ref).
+- `cluster_scheduling` (default: `:default`): how to place the blocks of a cluster; one of
+  `:default`, `:spread`, `:load_balancing` and `:dsmem_locality`.
+- `shared_memory_mode` (default: `:default`): which amounts of dynamic shared memory to allow; one
+  of `:default`, `:portable`, `:nonportable` and `:oversized`.
 - `shmem`(default: `0`): Amount of dynamic shared memory in bytes to allocate per thread block;
   used by [`CuDynamicSharedArray`](@ref).
 - `stream` (default: [`stream()`](@ref)): [`CuStream`](@ref) to launch the kernel on.

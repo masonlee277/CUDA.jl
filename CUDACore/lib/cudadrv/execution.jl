@@ -38,8 +38,9 @@ end
 
 """
     launch(f::CuFunction; args...; blocks::CuDim=1, threads::CuDim=1,
-           clustersize::CuDim=1, cooperative=false, dependent=false,
-           shmem=0, stream=stream())
+           clustersize::CuDim=1, preferred_clustersize=nothing,
+           cluster_scheduling=:default, shared_memory_mode=:default,
+           cooperative=false, dependent=false, shmem=0, stream=stream())
 
 Low-level call to launch a CUDA function `f` on the GPU, using `blocks` and `threads` as
 respectively the grid and block configuration. Dynamic shared memory is allocated according
@@ -47,6 +48,16 @@ to `shmem`, and the kernel is launched on stream `stream`. If `clustersize > 1` 
 capability is `>= 9.0`, [thread block clusters](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#thread-block-clusters)
 are launched. If `clustersize > 1` and compute capability is `< 9.0`, an error is thrown, as
 thread block clusters are not supported.
+
+With `preferred_clustersize`, a multiple of `clustersize` that divides `blocks`, the device groups
+the blocks into the larger clusters where it has room, and into clusters of `clustersize`
+otherwise. The kernel has to work with both, and must not be compiled for one cluster size.
+`cluster_scheduling` is `:default`, `:spread` or `:load_balancing`, or `:dsmem_locality` to
+prefer cores that are close to each other, which devices before compute capability 10.7 ignore.
+
+`shared_memory_mode` is `:default`, `:portable`, `:nonportable` or `:oversized`. The last one
+allows blocks to use up to [`max_oversized_shared_memory`](@ref) bytes, at the expense of all but
+8 KiB of the L1 cache.
 
 Setting `dependent=true` marks this as a programmatically dependent launch, allowing it to
 overlap with the preceding kernel in `stream`. The preceding kernel should call
@@ -76,6 +87,9 @@ end
 # most kernels), as none of this depends on them
 @noinline function launch_packed(f::CuFunction, kernelParams::Ptr{Ptr{Cvoid}};
                                  blocks::CuDim=1, threads::CuDim=1, clustersize::CuDim=1,
+                                 preferred_clustersize::Union{Nothing,CuDim}=nothing,
+                                 cluster_scheduling::Symbol=:default,
+                                 shared_memory_mode::Symbol=:default,
                                  cooperative::Bool=false, dependent::Bool=false,
                                  shmem::Integer=0, stream::CuStream=stream())
     blockdim = CuDim3(blocks)
@@ -97,6 +111,9 @@ end
         if clusterdim.x != 1 || clusterdim.y != 1 || clusterdim.z != 1
             error("Thread block clusters require CUDA 11.8 or higher")
         end
+        if preferred_clustersize !== nothing || cluster_scheduling !== :default || shared_memory_mode !== :default
+            error("Launch attributes require CUDA 11.8 or higher")
+        end
         try
             capture_submission(stream) do
                 if cooperative
@@ -117,30 +134,16 @@ end
         return
     end
 
-    attributes = Ref{NTuple{3,CUlaunchAttribute}}()
+    preferred_clusterdim = preferred_clustersize === nothing ? nothing : CuDim3(preferred_clustersize)
+    preferred_clusterdim === nothing || check_preferred_cluster(blockdim, clusterdim, preferred_clusterdim)
+    policy = cluster_scheduling === :default ? nothing : cluster_scheduling_policy(capability(device()), cluster_scheduling)
+    memory_mode = shared_memory_mode === :default ? nothing : shared_memory_mode_value(shared_memory_mode)
+
+    attributes = Ref{NTuple{MAX_LAUNCH_ATTRIBUTES,CUlaunchAttribute}}()
     GC.@preserve attributes stream begin
         attributes_ptr = Base.unsafe_convert(Ptr{CUlaunchAttribute}, attributes)
-        num_attributes = 0
-        if cooperative
-            attribute = attributes_ptr + num_attributes * sizeof(CUlaunchAttribute)
-            attribute.id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE
-            attribute.value.cooperative = 1
-            num_attributes += 1
-        end
-        if clusterdim.x != 1 || clusterdim.y != 1 || clusterdim.z != 1
-            attribute = attributes_ptr + num_attributes * sizeof(CUlaunchAttribute)
-            attribute.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-            attribute.value.clusterDim.x = clusterdim.x
-            attribute.value.clusterDim.y = clusterdim.y
-            attribute.value.clusterDim.z = clusterdim.z
-            num_attributes += 1
-        end
-        if dependent
-            attribute = attributes_ptr + num_attributes * sizeof(CUlaunchAttribute)
-            attribute.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
-            attribute.value.programmaticStreamSerializationAllowed = 1
-            num_attributes += 1
-        end
+        num_attributes = set_launch_attributes!(attributes_ptr; cooperative, dependent, clusterdim,
+                                                preferred_clusterdim, policy, memory_mode)
 
         config_attrs = num_attributes == 0 ? Ptr{CUlaunchAttribute}(C_NULL) : attributes_ptr
         config = CUlaunchConfig(blockdim.x, blockdim.y, blockdim.z,
@@ -154,6 +157,84 @@ end
         end
     end
 end
+
+const MAX_LAUNCH_ATTRIBUTES = 6
+
+@inline function launch_attribute!(attributes::Ptr{CUlaunchAttribute}, n, id::CUlaunchAttributeID)
+    attribute = attributes + (n - 1) * sizeof(CUlaunchAttribute)
+    attribute.id = id
+    return attribute
+end
+
+# Write the attributes of a launch from `attributes` on, and return how many there are
+function set_launch_attributes!(attributes::Ptr{CUlaunchAttribute}; cooperative::Bool, dependent::Bool,
+                                clusterdim::CuDim3, preferred_clusterdim::Union{Nothing,CuDim3},
+                                policy::Union{Nothing,CUclusterSchedulingPolicy},
+                                memory_mode::Union{Nothing,CUsharedMemoryMode})
+    n = 0
+    if cooperative
+        launch_attribute!(attributes, n += 1, CU_LAUNCH_ATTRIBUTE_COOPERATIVE).value.cooperative = 1
+    end
+    # a preferred size only has an effect next to a regular one, even if that is 1
+    if (clusterdim.x, clusterdim.y, clusterdim.z) != (1, 1, 1) || preferred_clusterdim !== nothing
+        attribute = launch_attribute!(attributes, n += 1, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
+        attribute.value.clusterDim.x = clusterdim.x
+        attribute.value.clusterDim.y = clusterdim.y
+        attribute.value.clusterDim.z = clusterdim.z
+    end
+    if preferred_clusterdim !== nothing
+        attribute = launch_attribute!(attributes, n += 1, CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)
+        attribute.value.preferredClusterDim.x = preferred_clusterdim.x
+        attribute.value.preferredClusterDim.y = preferred_clusterdim.y
+        attribute.value.preferredClusterDim.z = preferred_clusterdim.z
+    end
+    if policy !== nothing
+        launch_attribute!(attributes, n += 1, CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE).value.clusterSchedulingPolicyPreference = policy
+    end
+    if memory_mode !== nothing
+        launch_attribute!(attributes, n += 1, CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE).value.sharedMemoryMode = memory_mode
+    end
+    if dependent
+        launch_attribute!(attributes, n += 1, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION).value.programmaticStreamSerializationAllowed = 1
+    end
+    return n
+end
+
+function check_preferred_cluster(blockdim::CuDim3, clusterdim::CuDim3, preferred::CuDim3)
+    for dim in (:x, :y, :z)
+        size = getfield(preferred, dim)
+        size > 0 && size % getfield(clusterdim, dim) == 0 ||
+            throw(ArgumentError("Preferred cluster dimensions $preferred are not multiples of the cluster dimensions $clusterdim"))
+        getfield(blockdim, dim) % size == 0 ||
+            throw(ArgumentError("Block dimensions $blockdim are not multiples of the preferred cluster dimensions $preferred"))
+    end
+    return nothing
+end
+
+function cluster_scheduling_policy(capability::VersionNumber, policy::Symbol)
+    policy === :spread && return CU_CLUSTER_SCHEDULING_POLICY_SPREAD
+    policy === :load_balancing && return CU_CLUSTER_SCHEDULING_POLICY_LOAD_BALANCING
+    policy === :dsmem_locality ||
+        throw(ArgumentError("Unknown cluster scheduling policy $(repr(policy))"))
+    return capability >= v"10.7" ? CU_CLUSTER_SCHEDULING_POLICY_RUBIN_DSMEM_LOCALITY :
+                                   CU_CLUSTER_SCHEDULING_POLICY_DEFAULT
+end
+
+function shared_memory_mode_value(mode::Symbol)
+    mode === :portable && return CU_SHARED_MEMORY_MODE_REQUIRE_PORTABLE
+    mode === :nonportable && return CU_SHARED_MEMORY_MODE_ALLOW_NON_PORTABLE
+    mode === :oversized && return CU_SHARED_MEMORY_MODE_PREFER_OVERSIZED_SHARED_MEMORY
+    throw(ArgumentError("Unknown shared memory mode $(repr(mode))"))
+end
+
+"""
+    max_oversized_shared_memory(dev::CuDevice)
+
+The number of bytes of shared memory that a block can use when launched with
+`shared_memory_mode=:oversized`, or 0 if `dev` does not have this mode.
+"""
+max_oversized_shared_memory(dev::CuDevice) =
+    capability(dev) >= v"10.7" ? Int(attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_OVERSIZED_SHARED_MEMORY_PER_BLOCK)) : 0
 
 @noinline function diagnose_launch_failure(f::CuFunction, err; blockdim, threaddim,
                                            clusterdim, shmem)

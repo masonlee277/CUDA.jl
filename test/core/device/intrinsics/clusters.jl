@@ -1,4 +1,4 @@
-using CUDA.CUDACore: CUDACore
+using CUDA.CUDACore: CUDACore, CuDim3, CUlaunchAttribute, MAX_LAUNCH_ATTRIBUTES, @sm_str
 
 @testset "thread block clusters" begin
 
@@ -17,6 +17,52 @@ end
 @testset "alignment of tensor maps" begin
     # the driver wants tensor maps at multiples of 64 bytes, C compilers at multiples of 128
     @test all(_ -> last(CUDACore.with_aligned_tensormap(ptr -> UInt(ptr) % 128)) == 0, 1:100)
+end
+
+# what the driver is told about a launch (runs on any hardware)
+@testset "launch attributes" begin
+    function attributes(; cooperative=false, dependent=false, clusterdim=CuDim3(1), preferred_clusterdim=nothing,
+                          policy=nothing, memory_mode=nothing)
+        memory = Ref{NTuple{MAX_LAUNCH_ATTRIBUTES,CUlaunchAttribute}}()
+        GC.@preserve memory begin
+            ptr = Base.unsafe_convert(Ptr{CUlaunchAttribute}, memory)
+            n = CUDACore.set_launch_attributes!(ptr; cooperative, dependent, clusterdim, preferred_clusterdim, policy, memory_mode)
+            map(1:n) do i
+                attribute = ptr + (i - 1) * sizeof(CUlaunchAttribute)
+                words = unsafe_load(Ptr{NTuple{3,UInt32}}(attribute + 8))
+                unsafe_load(Ptr{UInt32}(attribute)) => Int.(words)
+            end
+        end
+    end
+
+    @test isempty(attributes())
+    @test only(attributes(clusterdim=CuDim3(1, 2, 1))) == (CUDACore.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION => (1, 2, 1))
+    all_of_them = attributes(; cooperative=true, dependent=true, clusterdim=CuDim3(1, 2, 1), preferred_clusterdim=CuDim3(1, 4, 1),
+                               policy=CUDACore.cluster_scheduling_policy(v"9.0", :load_balancing),
+                               memory_mode=CUDACore.shared_memory_mode_value(:portable))
+    @test length(all_of_them) == MAX_LAUNCH_ATTRIBUTES
+    @test map(first, all_of_them) == [2, 4, 11, 5, 18, 6]
+    @test all_of_them[2][2] == (1, 2, 1) && all_of_them[3][2] == (1, 4, 1)
+    @test map(attribute -> attribute[2][1], all_of_them[[1, 4, 5, 6]]) == [1, 2, 1, 1]
+
+    # a preferred size has no effect without a regular one
+    @test map(first, attributes(preferred_clusterdim=CuDim3(1, 4, 1))) == [4, 11]
+
+    locality = CUDACore.cluster_scheduling_policy.((v"9.0", v"10.0", v"10.7"), :dsmem_locality)
+    @test Int.(locality) == (0, 0, 3)
+    @test_throws ArgumentError CUDACore.cluster_scheduling_policy(v"9.0", :fastest)
+    @test_throws ArgumentError CUDACore.shared_memory_mode_value(:huge)
+
+    check(blocks, cluster, preferred) = CUDACore.check_preferred_cluster(CuDim3(blocks), CuDim3(cluster), CuDim3(preferred))
+    @test check((3, 8), (1, 2), (1, 4)) === nothing
+    @test_throws ArgumentError check((3, 8), (1, 2), (1, 3))
+    @test_throws ArgumentError check((3, 6), (1, 2), (1, 4))
+    @test_throws ArgumentError check((3, 8), (1, 2), (1, 0))
+
+    @test CUDACore.max_oversized_shared_memory(device()) == 0 || capability(device()) >= v"10.7"
+    if capability(device()) < v"9.0"
+        @test_throws ArgumentError CuTensorMap3D(CuArray{Float32}(undef, 8, 8, 8); dims=(8, 8, 9), box_dims=(4, 4, 1))
+    end
 end
 
 if capability(device()) >= v"9.0" && VERSION >= v"1.11-"
