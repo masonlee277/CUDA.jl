@@ -2708,6 +2708,36 @@ end
             @cuda threads=length(a) store_then_load(a, b)
             @test Array(a) == expected
         end
+
+        # the parent of an array whose indices don't start at 1
+        @eval struct BareOffsetArray{T} <: AbstractArray{T,1}
+            parent::BarePointerArray{T}
+            offset::Int
+        end
+        @eval @inline Base.getindex(x::BareOffsetArray, i::Integer) = x.parent[i - x.offset]
+        @eval @inline Base.parent(x::BareOffsetArray) = x.parent
+        function copy_from_one!(y, x)
+            i = threadIdx().x
+            @inbounds y[i] = x[i]
+            return
+        end
+
+        Base.invokelatest() do
+            x, y = CuArray(Float32.(1:40)), CUDA.zeros(Float32, 32)
+            bare = BarePointerArray(cudaconvert(x).ptr)
+            extent = CUDACore.AliasExtent(CUDACore.alias_extent(cudaconvert(x))..., (-2:37,))
+            shifted = CUDACore.HostAliasedArg(BareOffsetArray(bare, -3), extent)
+            @cuda threads=32 copy_from_one!(y, shifted)
+            @test Array(y) == 4:35
+            @cuda threads=32 copy_from_one!(y, parent(shifted))
+            @test Array(y) == 1:32
+            @test CUDACore.alias_extent(parent(shifted)) == CUDACore.alias_extent(shifted)
+
+            # an array type that doesn't define its parent
+            @test_throws ArgumentError parent(CUDACore.HostAliasedArg(bare, extent))
+            from_one = cudaconvert(BarePointerHostArray(x))
+            @test parent(from_one) === from_one
+        end
     end
 
     @testset "selective invariant loads" begin
