@@ -17,11 +17,14 @@ mutable struct CuFunction
     Base.@atomic max_threads::Int    # 0 until queried
     Base.@atomic launch_config::Any  # `nothing` or a `CachedLaunchConfiguration`
 
+    # which arguments the kernel accesses: an `ArgumentAccesses`, or `nothing` if not known
+    accesses::Any
+
     "Get a handle to a kernel function in a CUDA module."
     function CuFunction(mod::CuModule, name::String)
         handle_ref = Ref{CUfunction}()
         cuModuleGetFunction(handle_ref, mod, name)
-        new(handle_ref[], mod, 0, nothing)
+        new(handle_ref[], mod, 0, nothing, nothing)
     end
 end
 
