@@ -145,11 +145,11 @@ end
 
 @testset "other compiler options" begin
     @test CUDABackend().options === (;)
-    a, b = CUDA.rand(4), CUDA.rand(4) .+ 1f0
+    a, b = CuArray(Float32[1, 2, 3, 4]), CuArray(Float32[3, 5, 7, 11])
     out, out_approx = similar(a), similar(a)
     ptx(backend, out) = sprint(io -> CUDA.@device_code_ptx io=io divide!(backend)(out, a, b; ndrange=4))
     @test occursin("div.rn.f32", ptx(CUDABackend(), out))
-    @test !occursin("div.rn.f32", ptx(CUDABackend(; prec_div=0), out_approx))
+    @test occursin("div.full.f32", ptx(CUDABackend(; prec_div=1), out_approx))
     @test Array(out_approx) ≈ Array(out)
     @test_throws "unsupported keyword argument" divide!(CUDABackend(; precdiv=0))(out, a, b; ndrange=4)
 end
