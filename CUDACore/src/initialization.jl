@@ -36,7 +36,7 @@ function __init__()
 
     Base.@atomic device_pools.pools = Union{Nothing,DevicePool}[]
 
-    STATIC_BLOCK_SHAPE[] = !infra_disabled("F57")
+    read_switches!()
 
     register_reclaimable!(host_cache)
     register_reclaimable!(unified_cache)

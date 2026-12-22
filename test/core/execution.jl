@@ -1299,6 +1299,17 @@ end
     @test f(2) == 2
 end
 
+@testset "disabled optimizations" begin
+    # each list gives a target of its own, also after another one was used
+    for list in ("F1", "F1,F2", nothing, "F1")
+        withenv("AEOLUS_INFRA_DISABLE" => list) do
+            CUDACore.read_switches!()
+            @test CUDACore.compiler_config(device()).target.disable == CUDACore.GPUCompiler.default_disabled()
+        end
+    end
+    CUDACore.read_switches!()
+end
+
 @testset "parameter space" begin
     # arguments that don't fit the parameter space are passed through device memory
     function select(out, x, idx)

@@ -98,9 +98,19 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     return h
 end
 
-# `AEOLUS_INFRA_DISABLE` is a comma-separated list of the optimizations to switch off, and is only
-# read when Julia starts
+# `AEOLUS_INFRA_DISABLE` is a comma-separated list of the optimizations to switch off
 infra_disabled(id) = id in strip.(split(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ','))
+
+# a hash of the list, for `compiler_config`
+const SWITCHES = Ref(zero(UInt))
+
+# Looking at the environment takes 0.2 µs, too long for every launch, so do so once, when CUDA.jl
+# starts. A program that changes the list later has to call this.
+function read_switches!()
+    SWITCHES[] = hash(GPUCompiler.default_disabled())
+    STATIC_BLOCK_SHAPE[] = !infra_disabled("F57")
+    return
+end
 
 """
     CUDACore.STATIC_BLOCK_SHAPE
@@ -333,6 +343,7 @@ const compiler_config_lock = ReentrantLock()
 function compiler_config(dev; kwargs...)
     # (as a `NamedTuple`: hashing the `Pairs` boxes each value, on every launch)
     h = hash(dev, hash(values(kwargs)))
+    h = hash(SWITCHES[], h)
     Base.@lock compiler_config_lock begin
         get!(_compiler_configs, h) do
             _compiler_config(dev; kwargs...)
