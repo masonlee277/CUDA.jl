@@ -1063,6 +1063,47 @@ end
 end
 end
 
+if CUDA.driver_version() >= v"12.4"
+@testset "a loop that starts with a kernel" begin
+    function halve(condition, x, count, limit)
+        x[] /= 2
+        count[] += 1
+        set_condition!(condition, x[] > limit)
+        return
+    end
+    start(condition, x, limit) = (set_condition!(condition, x[] > limit); return)
+
+    x = CuArray([100f0])
+    count = CuArray([0])
+
+    graph = CuGraph()
+    condition = CuGraphCondition(graph)
+    first_node = capture!(graph) do
+        count .= 0
+        @cuda start(condition, x, 1f0)
+    end
+    loop = capture_while!(graph, condition; after=first_node) do body
+        capture!(body) do
+            @cuda halve(condition, x, count, 1f0)
+        end
+    end
+    capture!(graph; after=loop) do
+        x .+= 1
+    end
+
+    exec = instantiate(graph)
+    exec()
+    @test Array(x) == [100f0 / 2^7 + 1]
+    @test Array(count) == [7]
+
+    # the loop is not entered if the condition does not hold
+    copyto!(x, [0.5f0])
+    exec()
+    @test Array(x) == [1.5f0]
+    @test Array(count) == [0]
+end
+end
+
 @testset "wrapped graphs" begin
     handle = Ref{CUDACore.CUgraph}()
 
