@@ -388,6 +388,7 @@ function compiler_config(dev; kwargs...)
     # (as a `NamedTuple`: hashing the `Pairs` boxes each value, on every launch)
     h = hash(dev, hash(values(kwargs)))
     h = hash(SWITCHES[], h)
+    h = hash(GPUCompiler.enabled_passes[], h)
     Base.@lock compiler_config_lock begin
         get!(_compiler_configs, h) do
             _compiler_config(dev; kwargs...)
@@ -469,6 +470,7 @@ end
                                          inline_helpers::Bool=DEFAULT_INLINE_HELPERS[],
                                          target_aware_tm::Bool=DEFAULT_TARGET_AWARE_TM[],
                                          llvmgpu_mid_o3::Bool=DEFAULT_LLVMGPU_MID_O3[],
+                                         passes::String=GPUCompiler.enabled_passes[],
                                          kernel_param_budget=nothing, kwargs...)
     codegen in (:nvptx, :nvvm, :llvmgpu) ||
         throw(ArgumentError("`codegen` must be one of :nvptx, :nvvm, :llvmgpu; got $(repr(codegen))"))
@@ -577,7 +579,7 @@ end
         throw(ArgumentError("`kernel_param_budget` must be an integer between 1 and $limit"))
     end
     CompilerConfig(target, params; kernel, name, always_inline, debug_level,
-                   kernel_param_budget)
+                   kernel_param_budget, passes)
 end
 
 # the number of bytes the parameters of a kernel can take

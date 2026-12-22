@@ -350,7 +350,7 @@ const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level,
                          :fastmath, :ftz, :prec_div, :prec_sqrt, :lsr, :shared_recip,
                          :cold_outline, :math_diet, :dual_scalar_slp, :sparse_warp,
                          :inline_helpers, :target_aware_tm, :llvmgpu_mid_o3,
-                         :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
+                         :passes, :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
 const LAUNCH_KWARGS = (:cooperative, :dependent, :blocks, :threads, :clustersize, :shmem,
                        :stream)
 const LAUNCH_ONLY_KWARGS = (:cooperative, :dependent, :blocks, :threads, :shmem, :stream)
@@ -1153,6 +1153,8 @@ The following keyword arguments are supported:
   information, and `2` also gives a device-side stack trace and emits full debug info
   (like `nvcc -G`).
 - `fastmath`: use less precise square roots and flush denormals
+- `passes`: the names of the compiler passes of other packages to run, separated by commas.
+  Defaults to those that are on (see `GPUCompiler.register_passes!`).
 - `arch` and `ptx`: override the GPU architecture (matching nvcc/ptxas `-arch`) and the
   PTX ISA version to compile for. `arch` accepts either an [`SMVersion`](@ref) via the
   `sm"..."` string macro (e.g. `arch=sm"103a"` for architecture-accelerated codegen on
