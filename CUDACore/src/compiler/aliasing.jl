@@ -676,14 +676,14 @@ default_argument_bounds() =
     return ArgumentBounds(reach, compiled.small_integers & actual.small_integers)
 end
 
-function GPUCompiler.kernel_argument_reach(@nospecialize(job::AnyCUDAJob))
+function GPUCompiler.kernel_argument_reach(@nospecialize(job::CUDAKernelJob))
     reach = job.config.params.argument_bounds.reach
     reach == 0 && return nothing
     leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
     return [(arg, offset, Int(reach)) for (arg, offset, _) in leaves]
 end
 
-function GPUCompiler.kernel_argument_small_integers(@nospecialize(job::AnyCUDAJob))
+function GPUCompiler.kernel_argument_small_integers(@nospecialize(job::CUDAKernelJob))
     job.config.params.argument_bounds.small_integers || return nothing
     leaves = Tuple{Int,Int}[]
     for (arg, T) in enumerate(job.source.specTypes.parameters)
@@ -731,7 +731,7 @@ is outside `2:MAX_DISJOINT_LEAVES_LIMIT[]`.
     return disjoint_alias_key(L)
 end
 
-function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::AnyCUDAJob))
+function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::CUDAKernelJob))
     key = job.config.params.alias_key
     key === UInt64(0) && return nothing
     # `compile` runs in `initialization_world`, so invoke `_alias_leaves` in `job.world`
@@ -752,7 +752,7 @@ function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::AnyCUDAJob
             for (j, (arg, offset, _)) in enumerate(leaves)]
 end
 
-function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::AnyCUDAJob))
+function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::CUDAKernelJob))
     job.config.params.alias_invariant && return true
     key = job.config.params.alias_key
     key === UInt64(0) && return false
@@ -783,7 +783,7 @@ function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::AnyCUDAJ
     return isempty(classes) ? false : sort!(classes)
 end
 
-function _kernel_argument_streaming_stores(@nospecialize(job::AnyCUDAJob))
+function _kernel_argument_streaming_stores(@nospecialize(job::CUDAKernelJob))
     mask = job.config.params.alias_streaming_mask
     mask == 0 && return false
     if mask == typemax(UInt64)
@@ -799,15 +799,15 @@ function _kernel_argument_streaming_stores(@nospecialize(job::AnyCUDAJob))
     return classes
 end
 
-_kernel_argument_l2_256b_loads(@nospecialize(job::AnyCUDAJob)) =
+_kernel_argument_l2_256b_loads(@nospecialize(job::CUDAKernelJob)) =
     job.config.params.alias_l2_256b
 
 if isdefined(GPUCompiler, :kernel_argument_streaming_stores)
-    GPUCompiler.kernel_argument_streaming_stores(@nospecialize(job::AnyCUDAJob)) =
+    GPUCompiler.kernel_argument_streaming_stores(@nospecialize(job::CUDAKernelJob)) =
         _kernel_argument_streaming_stores(job)
 end
 if isdefined(GPUCompiler, :kernel_argument_l2_256b_loads)
-    GPUCompiler.kernel_argument_l2_256b_loads(@nospecialize(job::AnyCUDAJob)) =
+    GPUCompiler.kernel_argument_l2_256b_loads(@nospecialize(job::CUDAKernelJob)) =
         _kernel_argument_l2_256b_loads(job)
 end
 

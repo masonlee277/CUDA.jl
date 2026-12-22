@@ -191,6 +191,8 @@ active_kernel_cache() =
 
 const CUDACompilerConfig = CompilerConfig{PTXCompilerTarget, CUDACompilerParams}
 const AnyCUDAJob = CompilerJob{PTXCompilerTarget, <:AbstractCUDACompilerParams}
+# jobs of kernels, and not e.g. of callbacks for libraries, which have fewer parameters
+const CUDAKernelJob = CompilerJob{PTXCompilerTarget, CUDACompilerParams}
 
 # run the compiler in the world at the end of `__init__`, where the code precompiled for it
 # is still valid after packages loaded later invalidate methods it uses. only for our own
