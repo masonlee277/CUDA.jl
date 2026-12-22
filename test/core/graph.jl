@@ -1109,12 +1109,25 @@ end
         launch, other = CUDACore.captured_launch.(CUDACore.nodes(graph))
         @test other === nothing
         @test launch.kernel.f === add_kernel && launch.arguments === (cudaconvert(a), 2)
-        @test launch.options.threads == 4
+        @test launch.options.threads == 4 && isempty(launch.known_values)
 
         # copies of the operation were launched in the same way
         copied = CuGraph()
         CUDACore.copy_operations!(copied, graph)
         @test CUDACore.captured_launch(first(CUDACore.nodes(copied))) === launch
+
+        graph = capture() do
+            CUDACore.storing_known_values((a,)) do
+                @cuda threads=4 add_kernel(b, 0)
+                CUDACore.storing_known_values(() -> (@cuda threads=4 add_kernel(b, 0)), (view(b, 1:2),))
+            end
+            @cuda threads=4 add_kernel(b, 0)
+        end
+        ranges = [CUDACore.captured_launch(node).known_values for node in CUDACore.nodes(graph)]
+        in_a = CUDACore.alias_extent(cudaconvert(a))
+        start = first(CUDACore.alias_extent(cudaconvert(b)))
+        @test ranges == [[in_a], [in_a, (start, start + 16)], []]
+        @test CUDACore.storing_known_values(() -> 3, (a,)) == 3    # not capturing
     finally
         CUDACore.RECORD_LAUNCHES[] = false
     end

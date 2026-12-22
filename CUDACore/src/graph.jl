@@ -25,12 +25,14 @@ export CuGraph, CuGraphExec, CuGraphNode, CuGraphCondition, capture, capture!, c
     CUDACore.CapturedLaunch
 
 The launch of a kernel that a graph recorded: the `kernel`, its `arguments` as converted for the
-device, and the `options` it was launched with, such as `threads` and `blocks`.
+device, and the `options` it was launched with, such as `threads` and `blocks`. What it stores in
+the memory ranges `known_values` is there already (see [`storing_known_values`](@ref)).
 """
 struct CapturedLaunch
     kernel::HostKernel
     arguments::Tuple
     options::NamedTuple
+    known_values::Vector{NTuple{2,UInt}}
 end
 
 """
@@ -40,6 +42,31 @@ Whether graphs keep the launches that they capture (see [`captured_launch`](@ref
 replace launches turn this on. It doesn't keep the memory alive that the arguments refer to.
 """
 const RECORD_LAUNCHES = Ref(false)
+
+# where launches store values that are there already, in the current scope
+const known_value_ranges =
+    ScopedValues.ScopedValue{Vector{NTuple{2,UInt}}}(NTuple{2,UInt}[])
+
+"""
+    CUDACore.storing_known_values(f, arrays)
+
+Run `f()`, and note for the launches it captures that every value they store in `arrays` equals,
+bit by bit, what the array holds there already. Packages that rewrite graphs can then move
+operations that read these values to the other side of such a launch, or remove an earlier one that
+stored them. Nothing checks this promise.
+
+Outside of a capture, or if launches aren't recorded (see [`RECORD_LAUNCHES`](@ref)), this only
+runs `f()`.
+"""
+function storing_known_values(f, arrays)
+    RECORD_LAUNCHES[] && is_capturing(stream()) || return f()
+    ranges = map(collect(Any, arrays)) do array
+        range = alias_extent(cudaconvert(array))
+        range === nothing && throw(ArgumentError("cannot tell which memory a $(typeof(array)) uses"))
+        range
+    end
+    return ScopedValues.with(f, known_value_ranges => NTuple{2,UInt}[known_value_ranges[]; ranges])
+end
 
 # bookkeeping for a capture in progress, identified by its capture ID. this is needed to
 # find the capture that a stream is part of, which may be a different stream than the one the
@@ -134,7 +161,7 @@ end
     node = only(frontier)
     accesses === nothing || @lock capture.lock capture.accesses[node] = accesses
     if RECORD_LAUNCHES[]
-        launch = CapturedLaunch(kernel, arguments, (; blocks, kwargs...))
+        launch = CapturedLaunch(kernel, arguments, (; blocks, kwargs...), known_value_ranges[])
         @lock capture.lock capture.launches[node] = launch
     end
     return
