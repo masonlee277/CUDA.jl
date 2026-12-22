@@ -321,6 +321,17 @@ end
     contracted = code("", "mul.f32 %f2, %f1, %f1; add.f32 %f3, %f2, %f1;")
     @test occursin("FFMA", contracted) && occursin(".text.kernel", contracted)
     @test !occursin("FFMA", code("", "mul.f32 %f2, %f1, %f1; add.rn.f32 %f3, %f2, %f1;"))
+    # instructions belong to lines, a fused one to that of the sum (`ptxas` only fuses if it optimizes)
+    for (debug_level, opcode) in (0 => "FFMA", 1 => "FFMA", 2 => "FADD")
+        lines = split(code("", "mul.f32 %f2, %f1, %f1;\nadd.f32 %f3, %f2, %f1;"; debug_level), '\n')
+        sum = only(findall(contains(opcode), lines))
+        @test endswith(lines[findprev(contains("//## File"), lines, sum)], ", line 12")
+    end
+    # the text is kept for everything that it depends on
+    key = ("test", rand(UInt128))
+    @test CUDACore.kept_machine_code(() -> "first", key) == "first"
+    @test CUDACore.kept_machine_code(() -> "second", key) == "first"
+    @test CUDACore.kept_machine_code(() -> "third", (key, 1)) == "third"
     # a function that is linked later
     @test occursin("CALL", code(".extern .func (.param .b32 func_retval0) other(.param .b32 other_param_0)", """
         { .param .b32 p; .param .b32 r;
