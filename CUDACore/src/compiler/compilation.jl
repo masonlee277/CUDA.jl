@@ -98,28 +98,16 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     return h
 end
 
-# `AEOLUS_INFRA_DISABLE` is a comma-separated list of the optimizations to switch off
-infra_disabled(id) = id in strip.(split(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ','))
-
-# a hash of the list, for `compiler_config`
+# a hash of the list of optimizations to leave out, for `compiler_config`
 const SWITCHES = Ref(zero(UInt))
 
 # Looking at the environment takes 0.2 µs, too long for every launch, so do so once, when CUDA.jl
 # starts. A program that changes the list later has to call this.
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
-    STATIC_BLOCK_SHAPE[] = !infra_disabled("F57")
+    ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
     return
 end
-
-"""
-    CUDACore.STATIC_BLOCK_SHAPE
-
-Whether KernelAbstractions kernels with a static workgroup size are compiled for exactly the
-thread block dimensions they are launched with (`.reqntid`), instead of for at most as many
-threads (`.maxntid`).
-"""
-const STATIC_BLOCK_SHAPE = Ref(true)
 
 # Configurable defaults & optional per-kernel compiler policy hook
 const DEFAULT_FTZ             = Ref{Union{Nothing,Bool}}(nothing)

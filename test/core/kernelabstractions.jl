@@ -182,11 +182,11 @@ function ki_store_index!(A)
 end
 
 @testset "compiler options and tuning" begin
-    # a static workgroup size determines the dimensions of a block
+    # a static workgroup size bounds the number of threads per block
     A = CUDA.zeros(Int, 1024)
     kernel = store_global_linear!(CUDABackend(), 256)
     ptx = sprint(io -> CUDA.@device_code_ptx io=io kernel(A; ndrange=length(A)))
-    @test occursin(".reqntid 256, 1, 1", ptx)
+    @test occursin(".maxntid 256", ptx)
     @test Array(A) == 1:1024
 
     # tuning receives the number of work-items; prefer_blocks launches more, smaller blocks
