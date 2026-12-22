@@ -250,6 +250,8 @@ GPUCompiler.method_tables(@nospecialize(job::AnyCUDAJob)) =
 function optional_method_tables(target::PTXCompilerTarget)
     tables = Core.MethodTable[]
     GPUCompiler.is_enabled(target, "F18") && push!(tables, branchless_math)
+    # (its sums compute rounding errors, which `fastmath` would remove)
+    GPUCompiler.is_enabled(target, "F72") && !target.fastmath && push!(tables, ordinary_powers)
     return tables
 end
 
