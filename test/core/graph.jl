@@ -893,6 +893,7 @@ end
 @testset "memory accesses" begin
     a = CUDA.zeros(Int, 4)
     b = CUDA.zeros(Int, 4)
+    c = CUDA.zeros(Int32, 4)    # (filling larger elements takes a kernel)
     range(x) = (UInt(pointer(x)), UInt(pointer(x)) + sizeof(x))
     copy_kernel(a, b) = (i = threadIdx().x; @inbounds a[i] = b[i]; nothing)
     # a load from an address that is stored in memory can't be attributed to an argument
@@ -903,14 +904,14 @@ end
         @cuda threads=4 copy_kernel(a, b)
         @cuda indirect_kernel(a, ptrs)
         copyto!(b, a)
-        fill!(a, 0)
+        fill!(c, 0)
     end
     kernel, indirect, copy, set = CUDACore.memory_accesses.(CUDACore.nodes(graph))
     @test kernel.reads == [range(b)] && kernel.writes == [range(a)]
     @test isempty(kernel.overwrites) && kernel.blocks == 1
     @test indirect === nothing
     @test copy.reads == [range(a)] && copy.writes == copy.overwrites == [range(b)]
-    @test isempty(set.reads) && set.writes == set.overwrites == [range(a)]
+    @test isempty(set.reads) && set.writes == set.overwrites == [range(c)]
 end
 
 @testset "rewriting dependencies" begin
