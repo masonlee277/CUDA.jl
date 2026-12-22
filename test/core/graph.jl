@@ -899,17 +899,34 @@ end
     # a load from an address that is stored in memory can't be attributed to an argument
     indirect_kernel(a, ptrs) = (@inbounds a[1] = unsafe_load(ptrs[1]); nothing)
     ptrs = CuArray([reinterpret(CUDACore.LLVMPtr{Int,CUDACore.AS.Global}, pointer(b))])
+    # reductions in assembly can be attributed, unless they order other accesses
+    function reduction_kernel(a, ::Val{ordered}) where {ordered}
+        if ordered
+            CUDACore.@asmcall("membar.gl; red.global.add.u64 [\$0], \$1;", "l,l", true, Cvoid,
+                               Tuple{CUDACore.LLVMPtr{Int,CUDACore.AS.Global},Int},
+                               pointer(a), 1)
+        else
+            CUDACore.@asmcall("red.global.add.u64 [\$0], \$1;", "l,l", true, Cvoid,
+                               Tuple{CUDACore.LLVMPtr{Int,CUDACore.AS.Global},Int},
+                               pointer(a), 1)
+        end
+        return
+    end
 
     graph = capture() do
         @cuda threads=4 copy_kernel(a, b)
         @cuda indirect_kernel(a, ptrs)
+        @cuda reduction_kernel(a, Val(false))
+        @cuda reduction_kernel(a, Val(true))
         copyto!(b, a)
         fill!(c, 0)
     end
-    kernel, indirect, copy, set = CUDACore.memory_accesses.(CUDACore.nodes(graph))
+    kernel, indirect, reduction, ordered_reduction, copy, set = CUDACore.memory_accesses.(CUDACore.nodes(graph))
     @test kernel.reads == [range(b)] && kernel.writes == [range(a)]
     @test isempty(kernel.overwrites) && kernel.blocks == 1
     @test indirect === nothing
+    @test reduction.reads == reduction.writes == [range(a)]
+    @test ordered_reduction === nothing
     @test copy.reads == [range(a)] && copy.writes == copy.overwrites == [range(b)]
     @test isempty(set.reads) && set.writes == set.overwrites == [range(c)]
 end
