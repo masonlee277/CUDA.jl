@@ -2237,6 +2237,77 @@ end
     @test Array(y) == 1:32
 end
 
+@testset "32-bit offsets and integers" begin
+    # An array that starts `n` elements before `x`, so that kernels find the elements of `x` at the
+    # end of it without that anybody has to allocate all of it
+    before(x::CuArray{T}, n, dims...) where {T} =
+        CuDeviceArray{T,length(dims),CUDACore.AS.Global}(pointer(cudaconvert(x)) - n * sizeof(T), dims)
+    x, y = CuArray(Float32.(1:32)), CUDA.zeros(Float32, 32)
+
+    # `m * stride` and its multiples don't fit in 32 bits, but their sum is `n`
+    function copy_from!(y, x, n, m, stride)
+        i = threadIdx().x
+        @inbounds y[i] = x[n + i] + x[(i + m) * stride - (i - 1) * (stride - 1) - (m + 1) * stride + n + 1]
+        return
+    end
+    function copy_box!(y, x, i, j, k)
+        i += threadIdx().x
+        @inbounds y[threadIdx().x] = x[i, j, k]
+        return
+    end
+    function store_to!(x, n)
+        i = threadIdx().x
+        @inbounds x[n + i] = -i
+        return
+    end
+    # offsets close to every limit from which on a kernel needs another bit, and in both directions
+    for bits in 31:36, distance in (32, 1, 0, -100)
+        n = 2^(bits - 2) - 2^22 - distance
+        fill!(y, 0)
+        @cuda threads=32 copy_from!(y, before(x, n, n + 32), n, 2^29, 2^10 + 1)
+        @test Array(y) == 2 .* (1:32)
+        z = CuArray(zeros(Float32, 32))
+        @cuda threads=32 store_to!(before(z, n, n + 32), n)
+        @test Array(z) == -1:-1:-32
+    end
+    for (nx, ny, nz) in ((2^14, 2^14, 2), (2^15, 2^15, 3), (2^16 + 1, 2^16 - 1, 1))
+        fill!(y, 0)
+        @cuda threads=32 copy_box!(y, before(x, nx * ny * nz - 32, nx, ny, nz), nx - 32, ny, nz)
+        @test Array(y) == 1:32
+    end
+    for n in (-1, -2^10, -2^21)
+        fill!(y, 0)
+        @cuda threads=32 copy_from!(y, before(x, n, 32), n, 2^29, 2^10 + 1)
+        @test Array(y) == 2 .* (1:32)
+    end
+
+    function arithmetic!(r, a, b)
+        @inbounds begin
+            r[1], r[2], r[3] = a + b, a - b, a * b
+            r[4], r[5] = 3a - 5b, (a + b) * (a - b)
+            r[6], r[7] = b == 0 ? (0, 0) : (Base.sdiv_int(a, b), Base.srem_int(a, b))
+            r[8], r[9], r[10] = min(a, b), max(a, -b), abs(a)
+            r[11], r[12], r[13] = a << 3, a >> 3, a >>> 3
+            r[14], r[15] = a < b, a + b < 2a
+            r[16] = Base.fptosi(Int, Float64(a) * 3)
+            r[17] = 0
+            for k in a:3:a+7
+                r[17] += k * b
+            end
+        end
+        return
+    end
+    limits = (-2^30, -2^30 + 1, -3, 0, 1, 2^16, 2^30 - 1, 2^30)
+    beyond = (-2^31 - 1, -2^30 - 1, 2^30 + 1, 2^31, 2^32 + 3)
+    r = CUDA.zeros(Int, 17)
+    for (a, b) in Iterators.flatten((Iterators.product(limits, limits), Iterators.product(beyond, limits)))
+        @cuda threads=1 arithmetic!(r, a, b)
+        expected = zeros(Int, 17)
+        arithmetic!(expected, a, b)
+        @test Array(r) == expected
+    end
+end
+
 @testset "argument aliasing" begin
     function store_then_load(y, x)
         i = threadIdx().x
