@@ -1005,7 +1005,7 @@ end
         end
     end
     copies = launch_converted(kernel, arguments; kwargs...)
-    active_captures[] == 0 || record_accesses!(kernel, arguments, copies; kwargs...)
+    active_captures[] == 0 || record_launch!(kernel, arguments, copies; kwargs...)
     return
 end
 
