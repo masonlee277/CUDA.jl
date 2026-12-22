@@ -7,7 +7,7 @@ export clc_try_cancel!, clc_query_is_canceled, clc_query_first_ctaid, clc_query_
 export tmem_alloc!, tmem_relinquish_alloc_permit!, tmem_dealloc!,
        tmem_st_x4!, tmem_ld_x4, tmem_st_x8!, tmem_ld_x8, tmem_wait_st!, tmem_wait_ld!,
        TMEMScratchSlot, allocate_tmem_scratch, spill_x4!, reload_x4, spill_x8!, reload_x8,
-       free_tmem_scratch!
+       free_tmem_scratch!, tmem_columns
 
 ## 1. Blackwell Cluster Launch Control (`CLC`, sm_100+)
 
@@ -255,6 +255,30 @@ end
             reinterpret(Float32, r[7]), reinterpret(Float32, r[8]))
 end
 
+const TMEM_COLUMNS_PER_CORE = 512
+
+"""
+    tmem_columns(requests...)
+
+The number of tensor memory columns to allocate for all `requests` together: the smallest power of 2 from
+32 to 512 that holds them. The size of the allocation limits the number of blocks per core, to 2 for 256
+columns, for example. Throws an `ArgumentError` if a combined allocation is larger than that of the largest
+request alone, since the kernels should then be separate.
+"""
+function tmem_columns(request::Integer)
+    1 ≤ request ≤ TMEM_COLUMNS_PER_CORE ||
+        throw(ArgumentError("Tensor memory has $TMEM_COLUMNS_PER_CORE columns, got a request for $request."))
+    return max(32, nextpow(2, request))
+end
+
+function tmem_columns(requests::Integer...)
+    largest = tmem_columns(maximum(requests))
+    sum(requests) ≤ largest ||
+        throw(ArgumentError("Requests for $(join(requests, " + ")) columns of tensor memory do not fit in the \
+                             $largest columns of the largest one. Allocate them in separate kernels."))
+    return largest
+end
+
 """
     TMEMScratchSlot{Cols}
 
@@ -312,6 +336,48 @@ end
 @device_function @inline function reload_x8(slot::TMEMScratchSlot, col_offset::Int32)::NTuple{8, Float32}
     return tmem_ld_x8(slot.base_taddr + UInt32(col_offset))
 end
+
+# Load eight columns at each address, then wait for all loads. `tcgen05.ld` does not write its registers until
+# the wait, which the compiler does not know, so both have to be in one piece of assembly.
+@device_function @inline @generated function tmem_ld_x8_wait(addresses::NTuple{N, UInt32}) where N
+    words = 8N
+    loads = map(1:N) do n
+        registers = join(["\$$r" for r in 8(n - 1):(8n - 1)], ", ")
+        "tcgen05.ld.sync.aligned.32x32b.x8.b32 {$registers}, [\$$(words + n - 1)];"
+    end
+    assembly = join(loads, " ") * " tcgen05.wait::ld.sync.aligned;"
+    constraints = join([fill("=r", words); fill("r", N); "~{memory}"], ",")
+    registers = "{" * join(fill("i32", words), ", ") * "}"
+    inputs = join(["i32 %a$n" for n in 1:N], ", ")
+    copies = map(0:(words - 1)) do r
+        "%v$r = extractvalue $registers %loaded, $r\n" *
+        "%w$(r + 1) = insertvalue [$words x i32] %w$r, i32 %v$r, $r"
+    end
+    ir = """
+        define [$words x i32] @entry($inputs) #0 {
+            %loaded = call $registers asm sideeffect "$assembly", "$constraints"($inputs)
+            %w0 = insertvalue [$words x i32] undef, i32 0, 0
+            $(join(copies, "\n"))
+            ret [$words x i32] %w$words
+        }
+        attributes #0 = { alwaysinline }"""
+    arguments = [:(addresses[$n]) for n in 1:N]
+    results = [Expr(:tuple, (:(reinterpret(Float32, words[$(8(n - 1) + r)])) for r in 1:8)...) for n in 1:N]
+    return quote
+        require_sm_100a_or_f()
+        words = Base.llvmcall(($ir, "entry"), NTuple{$words, UInt32}, Tuple{$(fill(UInt32, N)...)}, $(arguments...))
+        return ($(results...),)
+    end
+end
+
+"""
+    reload_x8(slot, column_offsets::NTuple{N, Int32})
+
+The eight columns of `slot` from each offset on, as an `NTuple{N, NTuple{8, Float32}}`. Unlike the method for
+one offset, this one waits for the loads, so the values can be used right away.
+"""
+@device_function @inline reload_x8(slot::TMEMScratchSlot, column_offsets::NTuple{N, Int32}) where N =
+    tmem_ld_x8_wait(map(offset -> slot.base_taddr + (offset % UInt32), column_offsets))
 
 @device_function @inline function free_tmem_scratch!(slot::TMEMScratchSlot{Cols}) where {Cols}
     sync_threads()
