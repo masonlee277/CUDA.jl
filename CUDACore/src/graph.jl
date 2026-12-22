@@ -13,8 +13,8 @@
 # usual synchronization between tasks keeps working, and so that releasing memory is ordered
 # after the last launch of the graph.
 
-export CuGraph, CuGraphExec, CuGraphNode, capture, capture!, instantiate, launch, update,
-       update!, upload, @captured
+export CuGraph, CuGraphExec, CuGraphNode, CuGraphCondition, capture, capture!, capture_if!,
+       capture_while!, set_condition!, instantiate, launch, update, update!, upload, @captured
 @public nodes
 
 
@@ -196,12 +196,19 @@ mutable struct CuGraph
     # whether CUDA.jl destroys the graph (see `unsafe_wrap`)
     const owned::Bool
 
+    # the graph with the conditional node that this graph is the body of, if any
+    const parent::Union{Nothing,CuGraph}
+
     global function Base.unsafe_wrap(::Type{CuGraph}, handle::CUgraph; ctx::CuContext,
                                      own::Bool=false)
-        obj = new(handle, ctx, Base.IdSet{Managed}(), ReentrantLock(), own)
+        obj = new(handle, ctx, Base.IdSet{Managed}(), ReentrantLock(), own, nothing)
         own && resource_finalizer(obj)
         return obj
     end
+
+    # bodies are destroyed with their parent, which keeps the memory they use alive
+    global conditional_body(handle::CUgraph, parent::CuGraph) =
+        new(handle, parent.ctx, parent.memory, parent.lock, false, parent)
 end
 
 """
@@ -695,7 +702,7 @@ This functionality requires CUDA 12.3 or higher.
 function capture!(f::Function, graph::CuGraph; after::AbstractVector{CuGraphNode}=CuGraphNode[],
                   stream::Union{Nothing,CuStream}=nothing,
                   mode::CUstreamCaptureMode=STREAM_CAPTURE_MODE_RELAXED)
-    graph.owned ||
+    outermost(graph).owned ||
         throw(ArgumentError("Cannot capture into a graph that CUDA.jl doesn't own, as it couldn't keep the memory used by the captured operations alive"))
     driver_version() >= v"12.3" ||
         error("Capturing into an existing graph requires CUDA 12.3 or higher")
@@ -706,6 +713,110 @@ function capture!(f::Function, graph::CuGraph; after::AbstractVector{CuGraphNode
         capture_stream(f, graph, deps; mode, throw_error=true, stream)
     end
     return CuGraphNode[CuGraphNode(node, graph) for node in frontier]
+end
+
+
+## conditional nodes
+
+outermost(graph::CuGraph) = graph.parent === nothing ? graph : outermost(graph.parent)
+
+"""
+    CuGraphCondition(graph::CuGraph; default=false)
+
+A condition that decides, while `graph` is executing, whether the operations captured by
+[`capture_if!`](@ref) or [`capture_while!`](@ref) execute. It is reset to `default` each time
+the graph is launched. Kernels in the graph change it with [`set_condition!`](@ref).
+
+A condition has to be used by exactly one conditional node.
+"""
+struct CuGraphCondition
+    handle::CUgraphConditionalHandle
+    graph::CuGraph
+end
+
+function CuGraphCondition(graph::CuGraph; default::Bool=false)
+    driver_version() >= v"12.4" ||
+        error("Conditional graph nodes require CUDA 12.4 or higher")
+    graph = outermost(graph)
+    handle = Ref{CUgraphConditionalHandle}()
+    @lock graph.lock cuGraphConditionalHandleCreate(handle, graph, graph.ctx, default,
+                                                    CU_GRAPH_COND_ASSIGN_DEFAULT)
+    return CuGraphCondition(handle[], graph)
+end
+
+"The representation of a [`CuGraphCondition`](@ref) in kernels."
+struct CuDeviceGraphCondition
+    handle::CUgraphConditionalHandle
+end
+
+Adapt.adapt_structure(::KernelAdaptor, condition::CuGraphCondition) =
+    CuDeviceGraphCondition(condition.handle)
+
+"""
+    set_condition!(condition, value::Bool)
+
+Set a [`CuGraphCondition`](@ref) that was passed to a kernel. Only has an effect when the
+kernel executes as part of the graph of the condition. If several threads set different
+values, it's undefined which one is used.
+"""
+@device_function @inline function set_condition!(condition::CuDeviceGraphCondition, value::Bool)
+    cudaGraphSetConditional(condition.handle, UInt32(value))
+    return
+end
+
+"""
+    capture_if!(f, graph::CuGraph, condition::CuGraphCondition; after=CuGraphNode[])
+    capture_while!(f, graph::CuGraph, condition::CuGraphCondition; after=CuGraphNode[])
+
+Add a conditional node to `graph`, and call `f(body)` with an empty graph for the operations
+that depend on it. Add operations to `body` with [`capture!`](@ref), or nested conditional
+nodes. The operations execute if `condition` is true when the nodes in `after` have finished.
+With `capture_while!`, they execute again for as long as the condition is true afterwards.
+
+```julia
+graph = CuGraph()
+unfinished = CuGraphCondition(graph; default=true)
+capture_while!(graph, unfinished) do body
+    capture!(body) do
+        x .*= 2
+        @cuda check!(unfinished, x)  # calls `set_condition!(unfinished, x[1] < 100)`
+    end
+end
+```
+
+Returns the nodes that operations depending on the conditional node should depend on. The
+number of times that the operations executed isn't known to the CPU: have a kernel count, if
+necessary. This functionality requires CUDA 12.4 or higher.
+"""
+capture_if!, capture_while!
+
+capture_if!(f::Function, graph::CuGraph, condition::CuGraphCondition; kwargs...) =
+    capture_conditional!(f, graph, condition, CU_GRAPH_COND_TYPE_IF; kwargs...)
+capture_while!(f::Function, graph::CuGraph, condition::CuGraphCondition; kwargs...) =
+    capture_conditional!(f, graph, condition, CU_GRAPH_COND_TYPE_WHILE; kwargs...)
+
+function capture_conditional!(f, graph::CuGraph, condition::CuGraphCondition, type;
+                              after::AbstractVector{CuGraphNode}=CuGraphNode[])
+    condition.graph === outermost(graph) ||
+        throw(ArgumentError("The condition was created for another graph"))
+    all(node -> node.graph === graph, after) ||
+        throw(ArgumentError("Dependencies need to be nodes of the same graph"))
+    deps = CUgraphNode[node.handle for node in after]
+    node = Ref{CUgraphNode}()
+    params = Ref(CUgraphNodeParams(ntuple(_ -> 0x00, 256)))
+    body = @lock graph.lock context!(graph.ctx) do
+        GC.@preserve params begin
+            ptr = Base.unsafe_convert(Ptr{CUgraphNodeParams}, params)
+            ptr.type = CU_GRAPH_NODE_TYPE_CONDITIONAL
+            # (the driver returns a pointer to the graphs, which it owns, in `phGraph_out`)
+            ptr.conditional = CUDA_CONDITIONAL_NODE_PARAMS(condition.handle, type, 1, C_NULL,
+                                                           graph.ctx.handle)
+            cuGraphAddNode_v2(node, graph, deps, C_NULL, length(deps), params)
+            unsafe_load(unsafe_load(ptr.conditional).phGraph_out)
+        end
+    end
+    f(conditional_body(body, graph))
+    return [CuGraphNode(node[], graph)]
 end
 
 

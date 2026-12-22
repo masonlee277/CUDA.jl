@@ -143,6 +143,11 @@ both of them to finish. A graph can be visualized by displaying it as `text/vnd.
 e.g., using `show(stdout, MIME"text/vnd.graphviz"(), graph)`.
 
 
+Graphs can also decide by themselves which operations to execute, and how often. Kernels in the
+graph set a [`CuGraphCondition`](@ref), which determines whether the operations captured by
+[`capture_if!`](@ref) or [`capture_while!`](@ref) execute.
+
+
 ## Tasks
 
 Capturing only affects the capturing task, and the tasks it spawns:
