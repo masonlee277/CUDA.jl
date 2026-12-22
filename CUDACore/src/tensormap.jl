@@ -1,6 +1,6 @@
 # Host-side 3D TMA-Padded Array & Hopper/Blackwell TMA Tensor Map (`CuTensorMap3D`)
 
-export TMAPaddedCuArray, CuTensorMap3D
+export TMAPaddedCuArray, CuTensorMap3D, uses_large_allocation_class
 @public validate_tensormap_3d_contract, row_stride_bytes, plane_stride_bytes
 
 """
@@ -112,6 +112,36 @@ function validate_tensormap_3d_contract(::Type{T}, ptr_addr::UInt64,
     return nothing
 end
 
+# The driver function that selects the allocation class is newer than tensor maps
+function has_allocation_classes()
+    library = Libdl.dlopen(libcuda; throw_error=false)
+    return library !== nothing &&
+           Libdl.dlsym(library, :cuTensorMapSetAllocationClass; throw_error=false) !== nothing
+end
+
+"""
+    large_allocation_minimum(dev::CuDevice)
+
+The size in bytes from which on an allocation can use the large class of tensor maps, with which bulk copies
+that reach out of bounds are faster, or `nothing` if `dev` or its driver has no such class.
+"""
+function large_allocation_minimum(dev::CuDevice)
+    capability(dev) >= v"9.0" && has_allocation_classes() || return nothing
+    bytes = attribute(dev, CU_DEVICE_ATTRIBUTE_TENSOR_MAP_LARGE_TENSOR_MIN_SIZE)
+    return bytes == typemax(Cint) ? nothing : Int(bytes)
+end
+
+# The hardware may touch 128 KiB around the array, so all of that has to be in its allocation
+allows_large_allocation_class(minimum, bytes) = minimum !== nothing && bytes >= minimum
+
+# Select the large class for an array of `bytes` bytes if possible, and return whether it is in effect
+function select_allocation_class!(tensormap::Ptr{CUtensorMap}, dev::CuDevice, bytes)
+    allows_large_allocation_class(large_allocation_minimum(dev), bytes) || return false
+    class = Ref(CU_TENSOR_MAP_ALLOC_CLASS_SMALL)
+    cuTensorMapSetAllocationClass(tensormap, CU_TENSOR_MAP_ALLOC_CLASS_LARGE, class)
+    return class[] == CU_TENSOR_MAP_ALLOC_CLASS_LARGE
+end
+
 """
     CuTensorMap3D{T, P}
 
@@ -130,7 +160,15 @@ struct CuTensorMap3D{T, P}
     swizzle::CUtensorMapSwizzle
     l2_promotion::CUtensorMapL2promotion
     oob_fill::CUtensorMapFloatOOBfill
+    large_class::Bool
 end
+
+"""
+    uses_large_allocation_class(tensormap::CuTensorMap3D)
+
+Whether bulk copies with `tensormap` use the wider out-of-bounds window of the large allocation class.
+"""
+uses_large_allocation_class(tensormap::CuTensorMap3D) = tensormap.large_class
 
 # Call `f` with a pointer to a new tensor map, and return the tensor map and the result of `f`. The driver wants it at
 # a multiple of 64 bytes (and C compilers, of 128), but `Ref` aligns to 16.
@@ -159,8 +197,9 @@ function _encode_tensormap_3d(::Type{T}, parent::P,
     gstrides_arr = UInt64[gstrides[1], gstrides[2]]
     bdims_arr = UInt32[bdims[1], bdims[2], bdims[3]]
     estrides_arr = UInt32[estrides[1], estrides[2], estrides[3]]
+    bytes = gstrides[2] * gdims[3]
 
-    desc, _ = GC.@preserve parent gdims_arr gstrides_arr bdims_arr estrides_arr with_aligned_tensormap() do tensormap
+    desc, large_class = GC.@preserve parent gdims_arr gstrides_arr bdims_arr estrides_arr with_aligned_tensormap() do tensormap
         ptr = _tma_device_ptr(pointer(parent))
         validate_tensormap_3d_contract(T, UInt64(ptr), gdims, gstrides, bdims, swizzle)
         cuTensorMapEncodeTiled(
@@ -177,9 +216,10 @@ function _encode_tensormap_3d(::Type{T}, parent::P,
             l2_promotion,
             oob_fill
         )
+        select_allocation_class!(tensormap, device(), bytes)
     end
     return CuTensorMap3D{T, P}(desc, parent, gdims, gstrides, bdims,
-                               swizzle, l2_promotion, oob_fill)
+                               swizzle, l2_promotion, oob_fill, large_class)
 end
 
 function CuTensorMap3D(arr::TMAPaddedCuArray{T};
@@ -204,11 +244,19 @@ function CuTensorMap3D(arr::PaddedCuArray{T, S};
     return _encode_tensormap_3d(T, arr, gdims, gstrides, box_dims, swizzle, l2_promotion, oob_fill, element_strides)
 end
 
-# Also allow constructing directly from a raw 3D `CuArray` (validated for 16B row pitch!)
-function CuTensorMap3D(arr::CuArray{T, 3}; kwargs...) where {T}
-    nx, ny, nz = size(arr)
-    wrapped = TMAPaddedCuArray(arr, (nx, ny, nz), nx, (0, 0, 0))
-    return CuTensorMap3D(wrapped; kwargs...)
+# Also allow constructing directly from a raw 3D `CuArray` (validated for 16B row pitch!). A bulk store does not write
+# past `dims`, so that a tensor map with smaller `dims` than the array protects the halo behind them.
+function CuTensorMap3D(arr::CuArray{T, 3}; dims::Dims{3}=size(arr),
+                       box_dims::NTuple{3, Integer},
+                       swizzle::CUtensorMapSwizzle=CU_TENSOR_MAP_SWIZZLE_NONE,
+                       l2_promotion::CUtensorMapL2promotion=CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                       oob_fill::CUtensorMapFloatOOBfill=CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+                       element_strides::NTuple{3, Integer}=(1, 1, 1)) where {T}
+    all(dims .<= size(arr)) ||
+        throw(ArgumentError("The dimensions $dims of the tensor map exceed the size $(size(arr)) of the array"))
+    row = size(arr, 1) * sizeof(T)
+    return _encode_tensormap_3d(T, arr, UInt64.(dims), UInt64.((row, row * size(arr, 2))), box_dims,
+                                swizzle, l2_promotion, oob_fill, element_strides)
 end
 
 # Passing a `CuTensorMap3D` to `@cuda` or `kernel_compile` converts it automatically
