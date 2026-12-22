@@ -1094,6 +1094,18 @@ attribute!(pool2, CUDA.MEMPOOL_ATTR_RELEASE_THRESHOLD, UInt64(2^30))
                                                             ctx=context()))
 CUDA.unsafe_destroy!(pool2)
 
+# a memory location is an 8-byte tagged union: type at byte 0, device and domain at byte 4
+let loc = CUDACore.make_localized_mem_location(dev, 1)
+    @test sizeof(CUDACore.CUmemLocation) == 8
+    @test sizeof(CUDACore.CUmemPoolProps) == 88
+    @test loc.type == CUDACore.CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN
+    @test loc.data[5:8] == (UInt8(deviceid(dev)), 0x01, 0x00, 0x00)
+end
+pool3 = CuMemoryPool(dev; location=CUDACore.make_mem_location(
+    CUDACore.CU_MEM_LOCATION_TYPE_DEVICE, deviceid(dev)))
+@test pool3 != pool
+CUDA.unsafe_destroy!(pool3)
+
 # the pools that the driver returns aren't owned by CUDA.jl
 @test_throws ArgumentError CUDA.unsafe_destroy!(default_memory_pool(dev))
 @test_throws ArgumentError CUDA.unsafe_destroy!(memory_pool(dev))
