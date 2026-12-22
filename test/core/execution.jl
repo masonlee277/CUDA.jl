@@ -2748,6 +2748,50 @@ end
         end
     end
 
+    @testset "device arrays that don't know their extent" begin
+        @eval struct BarePointerArray{T} <: AbstractArray{T,1}
+            ptr::Core.LLVMPtr{T,CUDACore.AS.Global}
+        end
+        @eval @inline Base.getindex(x::BarePointerArray, i::Integer) = unsafe_load(x.ptr, i)
+        @eval @inline Base.setindex!(x::BarePointerArray{T}, v, i::Integer) where {T} =
+            (unsafe_store!(x.ptr, convert(T, v), i); x)
+        @eval CUDACore.alias_pointer_offset(::Type{<:BarePointerArray}) = 0
+        @eval CUDACore.alias_extent(::BarePointerArray) = nothing
+
+        # the host array that is converted to a `BarePointerArray`
+        @eval struct BarePointerHostArray{A}
+            data::A
+        end
+        @eval function Adapt.adapt_structure(to::CUDACore.KernelAdaptor, x::BarePointerHostArray)
+            dev = Adapt.adapt(to, x.data)
+            start, stop = CUDACore.alias_extent(dev)
+            return CUDACore.HostAliasedArg(BarePointerArray(dev.ptr), CUDACore.AliasExtent(start, stop, (1:length(dev),)))
+        end
+
+        Base.invokelatest() do
+            ha, hb = BarePointerHostArray(a), BarePointerHostArray(b)
+            da, db = cudaconvert(ha), cudaconvert(hb)
+            @test axes(da) == (1:length(a),)
+            @test alias_key(ha, hb) == alias_key(a, b)
+            @test alias_key(ha, ha) == 0
+            # without the extent, every argument may alias every other
+            @test CUDACore.alias_key(store_then_load, (da.dev, db)) == 0
+            @test CUDACore.alias_key(store_then_load, ((da.dev,), 1, db)) == 0
+
+            wrapped = (; x = (da, 2), y = db)
+            @test CUDACore.device_type(typeof(wrapped)) === typeof((; x = (da.dev, 2), y = db.dev))
+            @test CUDACore.device_value(wrapped) === (; x = (da.dev, 2), y = db.dev)
+            @test CUDACore.device_type(Tuple{Type{Float32},Int}) === Tuple{Type{Float32},Int}
+
+            # the kernel is compiled for, and launched with, the array without its extent
+            k = @cuda threads=length(a) store_then_load(ha, hb)
+            @test k.alias_key == alias_key(a, b)
+            expected = Array(a)
+            @cuda threads=length(a) store_then_load(a, b)
+            @test Array(a) == expected
+        end
+    end
+
     @testset "selective invariant loads" begin
         @eval struct AliasReadOnlyTable{A}
             data::A
