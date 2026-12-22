@@ -1213,11 +1213,13 @@ struct LinkedKernel
     state::KernelState
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
     kwargs::Any
-    # max threads per block for respecialization checks, or `typemax(Int)` when `maxthreads` was given
+    # max threads per block for respecialization checks, or `typemax(Int)` when `maxthreads` or
+    # `minthreads` was given
     respecialize_maxthreads::Int
 end
 
-respecialize_maxthreads(fun::CuFunction, kw::NamedTuple) = haskey(kw, :maxthreads) ? typemax(Int) : max_threads_per_block(fun)
+respecialize_maxthreads(fun::CuFunction, kw::NamedTuple) =
+    haskey(kw, :maxthreads) || haskey(kw, :minthreads) ? typemax(Int) : max_threads_per_block(fun)
 
 # what `cufunction` calls when the kernel isn't cached: a callable struct rather than a
 # closure, whose type would depend on the kernel's, compiling it (and the inlined

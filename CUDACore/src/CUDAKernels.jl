@@ -252,6 +252,20 @@ end
     return :(($(exprs...),))
 end
 
+# Kernels with a static workgroup size are compiled for the exact dimensions of a thread block.
+# That tells ptxas that all threads of a warp have the same ids along y and z if the extent
+# along x is a multiple of the warp size, so that it computes what only depends on these in
+# uniform registers.
+@inline function block_options(ctx::KA.CompilerMetadata, options::NamedTuple)
+    iterspace = KA.__iterspace(ctx)
+    CUDACore.STATIC_BLOCK_SHAPE[] && has_static_workitems(iterspace) || return options
+    items = size(KA.workitems(iterspace))
+    threads = ctx.launch isa KA.NDLaunch ? KI.pad3(KA.nd_grid(items)) : (prod(items), 1, 1)
+    return merge(Base.structdiff(options, NamedTuple{(:maxthreads,)}), (; minthreads=threads))
+end
+has_static_workitems(::Any) = false
+has_static_workitems(::KA.NDRange{N, B, <:KA.StaticSize}) where {N, B} = true
+
 if isdefined(KA, :supports_launch_converted)
     KA.supports_launch_converted(::CUDABackend) = true
 
@@ -284,7 +298,7 @@ if isdefined(KA, :supports_launch_converted)
         kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, akw.alias_key, clustersize;
                                      alias_streaming_mask=akw.alias_streaming_mask,
                                      argument_bounds=akw.argument_bounds, name,
-                                     kwargs...)
+                                     block_options(converted_ctx, values(kwargs))...)
         return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
     end
 
@@ -337,7 +351,7 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     source = CUDACore.methodinstance(typeof(cf), compiled_tt)
     bk_kw = (; always_inline=backend.always_inline, fastmath=backend.fastmath, rdc=backend.rdc,
                maxthreads=length(KA.workitems(iterspace)))
-    raw_kw = merge(bk_kw, akw, values(kwargs))
+    raw_kw = merge(block_options(ctx_dyn, bk_kw), akw, values(kwargs))
     if backend.maxregs !== nothing && !haskey(values(kwargs), :maxregs)
         raw_kw = merge(raw_kw, (; maxregs=backend.maxregs))
     end

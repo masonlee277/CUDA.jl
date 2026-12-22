@@ -98,6 +98,18 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     return h
 end
 
+# `AEOLUS_INFRA_DISABLE` is a comma-separated list of the optimizations to switch off
+infra_disabled(id) = id in strip.(split(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ','))
+
+"""
+    CUDACore.STATIC_BLOCK_SHAPE
+
+Whether KernelAbstractions kernels with a static workgroup size are compiled for exactly the
+thread block dimensions they are launched with (`.reqntid`), instead of for at most as many
+threads (`.maxntid`).
+"""
+const STATIC_BLOCK_SHAPE = Ref(true)
+
 # Configurable defaults & optional per-kernel compiler policy hook
 const DEFAULT_FTZ             = Ref{Union{Nothing,Bool}}(nothing)
 const DEFAULT_PREC_DIV        = Ref{Union{Nothing,Int}}(nothing)
