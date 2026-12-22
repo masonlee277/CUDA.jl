@@ -656,6 +656,9 @@ const PTXResult = @NamedTuple{asm::String, entry::String,
                               param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan},
                               needs_cudadevrt::Bool}
 
+# functions that `ptxas` provides, so that they don't have to be linked
+const functions_of_ptxas = ("vprintf", "malloc", "free", "__assertfail")
+
 # check that the kernel can be launched, and lower it to PTX
 function emit_ptx(@nospecialize(job::CompilerJob))
     check_argument_layout(job)
@@ -670,7 +673,7 @@ function emit_ptx(@nospecialize(job::CompilerJob))
             # intrinsics unknown to the in-process LLVM are still lowered by the back-end
             !startswith(f.name, "llvm.")
         end
-        intrinsic_fns = ["vprintf", "malloc", "free", "__assertfail",
+        intrinsic_fns = [functions_of_ptxas...,
                          "__nvvm_reflect" #= TODO: should have been optimized away =#]
         needs_cudadevrt = !isempty(setdiff(map(f -> f.name, undefined_fs), intrinsic_fns))
 
@@ -792,25 +795,43 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
     return ptxas_output, log
 end
 
+function ptxas_options(@nospecialize(job::CompilerJob), rdc::Bool)
+    options = String[]
+    if job.config.debug_level == 1
+        push!(options, "--generate-line-info")
+    elseif job.config.debug_level >= 2
+        push!(options, "--device-debug")
+    end
+    rdc && push!(options, "--compile-only")
+    return options
+end
+
+# what `ptxas` makes of PTX code, as text
+function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
+    nvdisasm = CUDA_Compiler.nvdisasm()::Cmd
+    if !isfile(first(nvdisasm))
+        @warn "`nvdisasm` is missing, so some kernels are compiled without optimizations that need to see their machine code." maxlog=1
+        return nothing
+    end
+    called = (m[1] for m in eachmatch(r"\.extern\s+\.func\s+(?:\([^)]*\)\s*)?([\w$]+)", asm))
+    rdc = job.config.params.rdc || !issubset(called, functions_of_ptxas)
+    cubin, _ = run_ptxas(job, asm, ptxas_options(job, rdc))
+    try
+        return read(`$nvdisasm --print-code $cubin`, String)
+    finally
+        rm(cubin)
+    end
+end
+
 # assemble PTX code into a cubin, linking the device runtime if needed. this only runs
 # external tools on private temporary files, so it does not need `cufunction_lock`.
 function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt::Bool)
     arch = cpu_name(job.config.params.sm)
 
-    ptxas_opts = String[]
-    nvlink_opts = String[]
-    ## debug flags
-    if job.config.debug_level == 1
-        push!(ptxas_opts, "--generate-line-info")
-    elseif job.config.debug_level >= 2
-        push!(ptxas_opts, "--device-debug")
-        push!(nvlink_opts, "--debug")
-    end
     ## relocatable device code
     rdc = needs_cudadevrt || job.config.params.rdc
-    if rdc
-        push!(ptxas_opts, "--compile-only")
-    end
+    ptxas_opts = ptxas_options(job, rdc)
+    nvlink_opts = job.config.debug_level >= 2 ? ["--debug"] : String[]
 
     ptxas_output, log = run_ptxas(job, asm, ptxas_opts)
     limit = job.config.params.raise_maxregs ? job.config.target.maxregs : nothing
