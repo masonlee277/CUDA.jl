@@ -184,6 +184,43 @@ function make_localized_mem_location(dev::CuDevice, domain::Integer)
     return loc[]
 end
 
+"""
+    locality_domain_count([dev::CuDevice]) -> Int
+
+The number of locality domains of a device, i.e., parts with their own SMs and nearby memory,
+such as the dies of a multi-die GPU. Drivers that don't support them report a single one.
+"""
+function locality_domain_count(dev::CuDevice=device())
+    count = Ref{Cint}(1)
+    res = unchecked_cuDeviceGetAttribute(count, DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, dev)
+    return res == SUCCESS ? max(Int(count[]), 1) : 1
+end
+
+"""
+    locality_domain(ptr::CuPtr) -> Union{Nothing,Int}
+
+The locality domain that the allocation `ptr` points into was placed in, or `nothing` if it
+wasn't placed in one.
+"""
+function locality_domain(ptr::CuPtr)
+    domain = Ref{Cint}(-1)
+    cuPointerGetAttribute(domain, POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL, ptr)
+    return domain[] < 0 ? nothing : Int(domain[])
+end
+
+"""
+    resident_locations(ptr::CuPtr, bytes::Integer; granularity::Integer=bytes)
+
+Where the pages of managed memory, or of pageable host memory, currently are: the most common
+`CUmemLocation` for every `granularity` bytes. The driver rejects other memory, which doesn't
+move. Use [`locality_domain`](@ref) to find out where that was placed.
+"""
+function resident_locations(ptr::CuPtr, bytes::Integer; granularity::Integer=bytes)
+    locations = Vector{CUmemLocation}(undef, cld(bytes, granularity))
+    cuMemGetLocationInfo(ptr, bytes, granularity, 0, locations)
+    return locations
+end
+
 function _vmm_alloc_prop(dev::CuDevice; compress::Bool=false)
     prop = Ref(CUmemAllocationProp(ntuple(_ -> UInt8(0), Val(32))))
     GC.@preserve prop begin
@@ -241,8 +278,8 @@ Allocate `bytesize` bytes of device memory using CUDA VMM (`cuMemCreate`,
 Compute Data Compression (`CU_MEM_ALLOCATION_COMP_GENERIC`) when `compress=true` and
 supported by the device. Verifies actual granted compression via
 `cuMemGetAllocationPropertiesFromHandle`. If `compress=true` is unsupported or compbit
-resources are exhausted and `fallback=true`, cleanly falls back to
-`CU_MEM_ALLOCATION_COMP_NONE`.
+resources are exhausted and `fallback=true`, falls back to `CU_MEM_ALLOCATION_COMP_NONE`,
+with a warning.
 """
 function alloc_vmm(bytesize::Integer; dev::CuDevice=device(),
                    compress::Bool=true, fallback::Bool=true)
@@ -304,6 +341,13 @@ function alloc_vmm(bytesize::Integer; dev::CuDevice=device(),
             unchecked_cuMemRelease(handle)
         end
         rethrow()
+    end
+
+    if compress && !granted_compressed
+        reason = supports_generic_compression(dev) ?
+            "the driver didn't grant it, possibly because resources for compression ran out" :
+            "the device doesn't support it"
+        @warn "Allocated memory on $(name(dev)) without the compression that was asked for: $reason" maxlog=1 _id=(:alloc_vmm, deviceid(dev), reason)
     end
 
     return VMMDeviceMemory(dev, ctx, reinterpret(CuPtr{Cvoid}, va_ptr), handle,

@@ -1106,6 +1106,20 @@ pool3 = CuMemoryPool(dev; location=CUDACore.make_mem_location(
 @test pool3 != pool
 CUDA.unsafe_destroy!(pool3)
 
+# pools that are local to a part of the device
+let count = CUDACore.locality_domain_count(dev)
+    @test count >= 1
+    @test_throws ArgumentError CUDACore.localized_memory_pool(dev, count)
+    @test_throws ArgumentError CUDACore.localized_memory_pool(dev, -1)
+    for domain in 0:count-1
+        pool4 = CUDACore.localized_memory_pool(dev, domain)
+        if count > 1
+            @test attribute(Cint, pool4, CUDA.MEMPOOL_ATTR_LOCALITY_DOMAIN_ID) == domain
+        end
+        CUDA.unsafe_destroy!(pool4)
+    end
+end
+
 # the pools that the driver returns aren't owned by CUDA.jl
 @test_throws ArgumentError CUDA.unsafe_destroy!(default_memory_pool(dev))
 @test_throws ArgumentError CUDA.unsafe_destroy!(memory_pool(dev))

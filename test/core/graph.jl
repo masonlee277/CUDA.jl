@@ -889,6 +889,61 @@ end
         @cuda threads=4 kernel(b, 2)
     end
 end
+
+@testset "memory accesses" begin
+    a = CUDA.zeros(Int, 4)
+    b = CUDA.zeros(Int, 4)
+    range(x) = (UInt(pointer(x)), UInt(pointer(x)) + sizeof(x))
+    copy_kernel(a, b) = (i = threadIdx().x; @inbounds a[i] = b[i]; nothing)
+    # a load from an address that is stored in memory can't be attributed to an argument
+    indirect_kernel(a, ptrs) = (@inbounds a[1] = unsafe_load(ptrs[1]); nothing)
+    ptrs = CuArray([reinterpret(CUDACore.LLVMPtr{Int,CUDACore.AS.Global}, pointer(b))])
+
+    graph = capture() do
+        @cuda threads=4 copy_kernel(a, b)
+        @cuda indirect_kernel(a, ptrs)
+        copyto!(b, a)
+        fill!(a, 0)
+    end
+    kernel, indirect, copy, set = CUDACore.memory_accesses.(CUDACore.nodes(graph))
+    @test kernel.reads == [range(b)] && kernel.writes == [range(a)]
+    @test isempty(kernel.overwrites) && kernel.blocks == 1
+    @test indirect === nothing
+    @test copy.reads == [range(a)] && copy.writes == copy.overwrites == [range(b)]
+    @test isempty(set.reads) && set.writes == set.overwrites == [range(a)]
+end
+
+@testset "rewriting dependencies" begin
+    a = CUDA.zeros(Int, 4)
+    b = CUDA.zeros(Int, 4)
+    kernel(a) = (a[threadIdx().x] += 1; nothing)
+    graph = capture() do
+        @cuda threads=4 kernel(a)
+        @cuda threads=4 kernel(b)
+    end
+    first_node = first(CUDACore.nodes(graph))
+    redirect!(exec) = update!(() -> (@cuda threads=4 kernel(b)), exec, first_node)
+
+    calls = Ref(0)
+    CUDACore.GRAPH_REWRITE_HOOK[] = (f, graph) -> (calls[] += 1; f(true))
+    exec = try
+        exec = instantiate(graph)
+        @test update(exec, graph)
+        @test calls[] == 2
+        # operations may now only use the memory that their dependencies were computed for
+        @test_throws ArgumentError redirect!(exec)
+        update!(() -> (@cuda threads=4 kernel(a)), exec, first_node)
+
+        instantiate(graph; optimize_dag=false)
+    finally
+        CUDACore.GRAPH_REWRITE_HOOK[] = nothing
+    end
+    @test calls[] == 2
+    redirect!(exec)
+    exec()
+    @test Array(a) == fill(0, 4)
+    @test Array(b) == fill(2, 4)
+end
 end
 
 @testset "wrapped graphs" begin
