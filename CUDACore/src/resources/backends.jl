@@ -376,11 +376,26 @@ function host_pool()
     supported ? try_create_pool() do
       pool = CuMemoryPool(device(); location_type=CU_MEM_LOCATION_TYPE_HOST, location_id=0)
       access!(pool, collect(devices()), ACCESS_FLAGS_PROT_READWRITE)
+      attribute!(pool, MEMPOOL_ATTR_RELEASE_THRESHOLD, host_pool_threshold())
       host_pool_created[] = true
       pool
     end : nothing
   end::Union{Nothing,CuMemoryPool}
 end
+
+# how many bytes the host pool keeps when a stream, event or context is synchronized. by
+# default a pool then returns all unused memory to the system, and reusing memory requires
+# pinning it again. pinned memory can't be swapped out, so don't keep most of it either.
+host_pool_threshold() = if haskey(ENV, "JULIA_CUDA_HOST_POOL_THRESHOLD")
+  UInt64(parse_limit(ENV["JULIA_CUDA_HOST_POOL_THRESHOLD"]))
+elseif infra_disabled("F90")
+  UInt64(0)
+else
+  UInt64(Sys.total_memory() ÷ 4)
+end
+
+# whether the host pool was used since `pool_cleanup` last looked
+const host_pool_used = Threads.Atomic{Bool}(false)
 
 # so that reclaiming memory doesn't create the host pool in a program that never allocated
 # pinned memory (creating a pool maps memory, which has hung in sandboxed containers, #3592)
@@ -494,6 +509,7 @@ purge!(cache::BlockCache) = cache_release!(cache)
 function alloc_host(sz, state=active_state())
   pool = host_pool()
   if pool !== nothing
+    host_pool_used[] = true
     ptr = alloc_from_pool(pool, sz, state.stream)
     return HostMemory(state.context, reinterpret(Ptr{Cvoid}, ptr), sz, true)
   end

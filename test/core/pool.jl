@@ -91,6 +91,22 @@ end
     @test CUDACore.parse_limit("8GiB")   == UInt(8*1024*1024*1024)
 end
 
+host_pool = CUDACore.host_pool()
+host_pool === nothing || @testset "the host pool keeps memory pinned" begin
+    pool_attribute(attr) = CUDA.attribute(UInt64, host_pool, attr)
+    @test pool_attribute(CUDA.MEMPOOL_ATTR_RELEASE_THRESHOLD) == CUDACore.host_pool_threshold()
+
+    CUDA.reclaim()
+    a = CuArray{UInt8,1,CUDA.HostMemory}(undef, 2^26)
+    CUDA.unsafe_free!(a)
+    CUDA.synchronize()
+    @test pool_attribute(CUDA.MEMPOOL_ATTR_RESERVED_MEM_CURRENT) >= 2^26
+
+    # until it's reclaimed
+    CUDA.reclaim()
+    @test pool_attribute(CUDA.MEMPOOL_ATTR_RESERVED_MEM_CURRENT) < 2^26
+end
+
 @testset "one reclaim resolves PTDS releases" begin
     CUDA.reclaim()
     for M in (CUDA.DeviceMemory, CUDA.HostMemory, CUDA.UnifiedMemory)

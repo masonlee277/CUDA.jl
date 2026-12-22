@@ -1,3 +1,5 @@
+using CUDA.CUDACore: CUDACore
+
 @testset "thread block clusters" begin
 
 # the barriers must survive to device IR on every Julia; on LLVM <= 16 they
@@ -10,6 +12,11 @@
         cluster_arrive()
         cluster_wait()
     end
+end
+
+@testset "alignment of tensor maps" begin
+    # the driver wants tensor maps at multiples of 64 bytes, C compilers at multiples of 128
+    @test all(_ -> last(CUDACore.with_aligned_tensormap(ptr -> UInt(ptr) % 128)) == 0, 1:100)
 end
 
 if capability(device()) >= v"9.0" && VERSION >= v"1.11-"

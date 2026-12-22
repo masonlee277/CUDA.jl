@@ -944,14 +944,11 @@ const MEMCPY3D_MIN_ROW_BYTES = 256
 # describe the copy of a block as a 3D copy: after skipping singleton dimensions and merging
 # those that are contiguous in both arrays, there must be at most three dimensions left, the
 # first contiguous, the others whole multiples of the row pitch. strides are in elements.
-function memcpy3d_layout(dest::AbstractArray{T,N}, Rdest::CartesianIndices{N},
-                         src::AbstractArray{T,N}, Rsrc::CartesianIndices{N}) where {T,N}
+function memcpy3d_layout(::Type{T}, extents::Dims{N}, dstrides::Dims{N},
+                         sstrides::Dims{N}) where {T,N}
     dims = NTuple{3,Int}[]  # extent, destination stride, source stride
-    for d in 1:N
-        n = length(Rdest.indices[d])
+    for (n, dstride, sstride) in zip(extents, dstrides, sstrides)
         n == 1 && continue
-        dstride = step(Rdest.indices[d]) * prod(size(dest)[1:d-1])
-        sstride = step(Rsrc.indices[d]) * prod(size(src)[1:d-1])
         if !isempty(dims)
             m, dprev, sprev = dims[end]
             if dstride == m*dprev && sstride == m*sprev
@@ -984,7 +981,8 @@ function memcpy3d_block_layout(dest, Rdest, src, Rsrc; host_is_dest::Bool)
     isbitstype(T) && !in_capture(stream()) || return nothing
     size(Rdest) == size(Rsrc) || return nothing
     checkbounds(Bool, dest, Rdest) && checkbounds(Bool, src, Rsrc) || return nothing
-    layout = memcpy3d_layout(dest, Rdest, src, Rsrc)
+    layout = memcpy3d_layout(T, size(Rdest), strides(dest) .* map(step, Rdest.indices),
+                             strides(src) .* map(step, Rsrc.indices))
     layout === nothing && return nothing
     layout.width * aligned_sizeof(T) >= MEMCPY3D_MIN_ROW_BYTES || return nothing
 
@@ -1006,18 +1004,8 @@ function Base.copyto!(dest::Array{T,N}, Rdest::CartesianIndices{N},
                                src::AbstractGPUArray{T,N}, Rsrc::CartesianIndices{N})
     end
 
-    context!(context(src)) do
-        # see `unsafe_copyto!(::Array, ...)`
-        synchronize(src)
-        GC.@preserve src dest begin
-            unsafe_copy3d!(pointer(dest, LinearIndices(dest)[first(Rdest)]), HostMemory,
-                           pointer(src, LinearIndices(src)[first(Rsrc)]), memcpy3d_type(src),
-                           layout.width, layout.height, layout.depth;
-                           dstPitch=layout.dpitch*aligned_sizeof(T), dstHeight=layout.dheight,
-                           srcPitch=layout.spitch*aligned_sizeof(T), srcHeight=layout.sheight)
-        end
-    end
-    return dest
+    return unsafe_memcpy3d!(dest, LinearIndices(dest)[first(Rdest)],
+                            src, LinearIndices(src)[first(Rsrc)], layout)
 end
 
 function Base.copyto!(dest::DenseCuArray{T,N}, Rdest::CartesianIndices{N},
@@ -1029,19 +1017,72 @@ function Base.copyto!(dest::DenseCuArray{T,N}, Rdest::CartesianIndices{N},
                                src::Array{T,N}, Rsrc::CartesianIndices{N})
     end
 
+    return unsafe_memcpy3d!(dest, LinearIndices(dest)[first(Rdest)],
+                            src, LinearIndices(src)[first(Rsrc)], layout)
+end
+
+function unsafe_memcpy3d!(dest::Array{T}, doffs, src::DenseCuArray{T}, soffs, layout) where T
+    context!(context(src)) do
+        # see `unsafe_copyto!(::Array, ...)`
+        synchronize(src)
+        GC.@preserve src dest begin
+            unsafe_copy3d!(pointer(dest, doffs), HostMemory,
+                           pointer(src, soffs), memcpy3d_type(src),
+                           layout.width, layout.height, layout.depth;
+                           dstPitch=layout.dpitch*aligned_sizeof(T), dstHeight=layout.dheight,
+                           srcPitch=layout.spitch*aligned_sizeof(T), srcHeight=layout.sheight)
+        end
+    end
+    return dest
+end
+
+function unsafe_memcpy3d!(dest::DenseCuArray{T}, doffs, src::Array{T}, soffs, layout) where T
     context!(context(dest)) do
         GC.@preserve src dest with_managed_arrays(dest) do
             # (synchronously, so that the caller can modify `src` when this returns)
-            unsafe_copy3d!(unmanaged_pointer(dest, LinearIndices(dest)[first(Rdest)]),
-                           memcpy3d_type(dest),
-                           pointer(src, LinearIndices(src)[first(Rsrc)]), HostMemory,
+            unsafe_copy3d!(unmanaged_pointer(dest, doffs), memcpy3d_type(dest),
+                           pointer(src, soffs), HostMemory,
                            layout.width, layout.height, layout.depth;
-                           dstPitch=layout.dpitch*aligned_sizeof(T),
-                           dstHeight=layout.dheight,
-                           srcPitch=layout.spitch*aligned_sizeof(T),
-                           srcHeight=layout.sheight)
+                           dstPitch=layout.dpitch*aligned_sizeof(T), dstHeight=layout.dheight,
+                           srcPitch=layout.spitch*aligned_sizeof(T), srcHeight=layout.sheight)
         end
     end
+    return dest
+end
+
+# the same for whole arrays and strided views, e.g. `Array(view(A, 2:n-1, 2:n-1, :))`.
+# without this, GPUArrays packs the view into a temporary array on the device.
+
+function memcpy3d_view_layout(dest::AbstractArray{T,N}, src::AbstractArray{T,N},
+                              view::StridedSubCuArray{T,N}) where {T,N}
+    isbitstype(T) && !in_capture(stream()) || return nothing
+    infra_disabled("F90") && return nothing
+    size(dest) == size(src) || return nothing
+    parentindices(view) isa Tuple{Vararg{Union{Integer,AbstractRange{<:Integer}}}} ||
+        return nothing
+    Base.mightalias(dest, src) && return nothing
+    layout = memcpy3d_layout(T, size(src), strides(dest), strides(src))
+    layout === nothing && return nothing
+    layout.width * aligned_sizeof(T) >= MEMCPY3D_MIN_ROW_BYTES || return nothing
+    return layout
+end
+
+# the linear index in the parent of a view's first element
+first_parent_index(view::SubArray) =
+    LinearIndices(parent(view))[map(first, parentindices(view))...]
+
+function Base.copyto!(dest::Array{T,N}, src::StridedSubCuArray{T,N}) where {T,N}
+    isempty(src) && return dest
+    layout = memcpy3d_view_layout(dest, src, src)
+    layout === nothing && return copyto!(dest, 1, src, 1, length(src))
+    return unsafe_memcpy3d!(dest, 1, parent(src), first_parent_index(src), layout)
+end
+
+function Base.copyto!(dest::StridedSubCuArray{T,N}, src::Array{T,N}) where {T,N}
+    isempty(src) && return dest
+    layout = memcpy3d_view_layout(dest, src, dest)
+    layout === nothing && return copyto!(dest, 1, src, 1, length(src))
+    unsafe_memcpy3d!(parent(dest), first_parent_index(dest), src, 1, layout)
     return dest
 end
 

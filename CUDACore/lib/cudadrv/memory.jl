@@ -147,18 +147,87 @@ function supports_generic_compression(dev::CuDevice=device())
     attribute(dev, DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED) == 1
 end
 
+# `CUmemLocation` is a tagged union that Clang.jl exposes as raw bytes: the location type is
+# stored at byte 0, and the union (an `id`, or a pair of device and locality domain) at byte 4.
+
+"""
+    make_mem_location(type::CUmemLocationType, id::Integer) -> CUmemLocation
+
+Describe a memory location that is identified by a single `id`, such as a device ordinal.
+"""
+function make_mem_location(type::CUmemLocationType, id::Integer)
+    loc = Ref(CUmemLocation(ntuple(_ -> UInt8(0), Val(8))))
+    GC.@preserve loc begin
+        ptr = Base.unsafe_convert(Ptr{CUmemLocation}, loc)
+        ptr.type = type
+        ptr.id = Cint(id)
+    end
+    return loc[]
+end
+
+"""
+    make_localized_mem_location(dev::CuDevice, domain::Integer) -> CUmemLocation
+
+Describe the memory that is local to locality domain `domain` of `dev`, such as a single
+die of a multi-die GPU.
+"""
+function make_localized_mem_location(dev::CuDevice, domain::Integer)
+    loc = Ref(CUmemLocation(ntuple(_ -> UInt8(0), Val(8))))
+    GC.@preserve loc begin
+        ptr = Base.unsafe_convert(Ptr{CUmemLocation}, loc)
+        ptr.type = CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN
+        # Clang.jl types the anonymous `localized` struct as `Cvoid`, so store its fields directly
+        localized = convert(Ptr{UInt8}, ptr.localized)
+        unsafe_store!(localized, UInt8(deviceid(dev)), 1)
+        unsafe_store!(localized, UInt8(domain), 2)
+    end
+    return loc[]
+end
+
+"""
+    locality_domain_count([dev::CuDevice]) -> Int
+
+The number of locality domains of a device, i.e., parts with their own SMs and nearby memory,
+such as the dies of a multi-die GPU. Drivers that don't support them report a single one.
+"""
+function locality_domain_count(dev::CuDevice=device())
+    count = Ref{Cint}(1)
+    res = unchecked_cuDeviceGetAttribute(count, DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, dev)
+    return res == SUCCESS ? max(Int(count[]), 1) : 1
+end
+
+"""
+    locality_domain(ptr::CuPtr) -> Union{Nothing,Int}
+
+The locality domain that the allocation `ptr` points into was placed in, or `nothing` if it
+wasn't placed in one.
+"""
+function locality_domain(ptr::CuPtr)
+    domain = Ref{Cint}(-1)
+    cuPointerGetAttribute(domain, POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL, ptr)
+    return domain[] < 0 ? nothing : Int(domain[])
+end
+
+"""
+    resident_locations(ptr::CuPtr, bytes::Integer; granularity::Integer=bytes)
+
+Where the pages of managed memory, or of pageable host memory, currently are: the most common
+`CUmemLocation` for every `granularity` bytes. The driver rejects other memory, which doesn't
+move. Use [`locality_domain`](@ref) to find out where that was placed.
+"""
+function resident_locations(ptr::CuPtr, bytes::Integer; granularity::Integer=bytes)
+    locations = Vector{CUmemLocation}(undef, cld(bytes, granularity))
+    cuMemGetLocationInfo(ptr, bytes, granularity, 0, locations)
+    return locations
+end
+
 function _vmm_alloc_prop(dev::CuDevice; compress::Bool=false)
     prop = Ref(CUmemAllocationProp(ntuple(_ -> UInt8(0), Val(32))))
-    loc = Ref(CUmemLocation(ntuple(_ -> UInt8(0), Val(8))))
-    GC.@preserve prop loc begin
-        loc_ptr = Base.unsafe_convert(Ptr{CUmemLocation}, loc)
-        loc_ptr.type = CU_MEM_LOCATION_TYPE_DEVICE
-        loc_ptr.id = Cint(deviceid(dev))
-
+    GC.@preserve prop begin
         prop_ptr = Base.unsafe_convert(Ptr{CUmemAllocationProp}, prop)
         prop_ptr.type = CU_MEM_ALLOCATION_TYPE_PINNED
         prop_ptr.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE
-        prop_ptr.location = loc[]
+        prop_ptr.location = make_mem_location(CU_MEM_LOCATION_TYPE_DEVICE, deviceid(dev))
         comp_flag = compress ? Cuchar(CU_MEM_ALLOCATION_COMP_GENERIC) :
                                Cuchar(CU_MEM_ALLOCATION_COMP_NONE)
         flags_ptr = prop_ptr.allocFlags
@@ -168,14 +237,9 @@ function _vmm_alloc_prop(dev::CuDevice; compress::Bool=false)
 end
 
 function _vmm_set_access(va_ptr::CUdeviceptr, mapped_size::Int, dev::CuDevice)
-    loc = Ref(CUmemLocation(ntuple(_ -> UInt8(0), Val(8))))
-    GC.@preserve loc begin
-        loc_ptr = Base.unsafe_convert(Ptr{CUmemLocation}, loc)
-        loc_ptr.type = CU_MEM_LOCATION_TYPE_DEVICE
-        loc_ptr.id = Cint(deviceid(dev))
-        access_desc = Ref(CUmemAccessDesc(loc[], CU_MEM_ACCESS_FLAGS_PROT_READWRITE))
-        cuMemSetAccess(va_ptr, Csize_t(mapped_size), access_desc, Csize_t(1))
-    end
+    location = make_mem_location(CU_MEM_LOCATION_TYPE_DEVICE, deviceid(dev))
+    access_desc = Ref(CUmemAccessDesc(location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE))
+    cuMemSetAccess(va_ptr, Csize_t(mapped_size), access_desc, Csize_t(1))
     return
 end
 
@@ -214,8 +278,8 @@ Allocate `bytesize` bytes of device memory using CUDA VMM (`cuMemCreate`,
 Compute Data Compression (`CU_MEM_ALLOCATION_COMP_GENERIC`) when `compress=true` and
 supported by the device. Verifies actual granted compression via
 `cuMemGetAllocationPropertiesFromHandle`. If `compress=true` is unsupported or compbit
-resources are exhausted and `fallback=true`, cleanly falls back to
-`CU_MEM_ALLOCATION_COMP_NONE`.
+resources are exhausted and `fallback=true`, falls back to `CU_MEM_ALLOCATION_COMP_NONE`,
+with a warning.
 """
 function alloc_vmm(bytesize::Integer; dev::CuDevice=device(),
                    compress::Bool=true, fallback::Bool=true)
@@ -277,6 +341,13 @@ function alloc_vmm(bytesize::Integer; dev::CuDevice=device(),
             unchecked_cuMemRelease(handle)
         end
         rethrow()
+    end
+
+    if compress && !granted_compressed
+        reason = supports_generic_compression(dev) ?
+            "the driver didn't grant it, possibly because resources for compression ran out" :
+            "the device doesn't support it"
+        @warn "Allocated memory on $(name(dev)) without the compression that was asked for: $reason" maxlog=1 _id=(:alloc_vmm, deviceid(dev), reason)
     end
 
     return VMMDeviceMemory(dev, ctx, reinterpret(CuPtr{Cvoid}, va_ptr), handle,
