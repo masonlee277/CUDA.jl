@@ -117,12 +117,13 @@ end
     CUDACore.RAISE_REGISTER_LIMIT
 
 Whether a kernel gets more registers than the compiler policy chose with `maxregs`, if its spills
-would take too much of the L1 cache: more than half of it, or more than what is left beside 2 KiB
-for each warp that runs at the same time. A limit from the caller always stays as it is.
+would take too much of the L1 cache: more than 5/12 of it, for all warps that run at the same time.
+A limit from the caller always stays as it is.
 
-The 2 KiB rest on one measurement. On a T4, a kernel took 659, 548 and 532 µs with 72, 80 and 96
-registers, where its 28, 24 and 20 warps spill 28, 6 and 5 KiB. The half rests on a count for an
-H100, of the spilled values that leave the cache by their reuse distance. It isn't measured.
+The threshold lies between two kernels that were measured on a T4 with its 64 KiB. One spills 24 KiB
+with 64 registers, and was 8% slower with 96. The other spills 28 KiB with 72 registers, and was 17%
+faster with 80. For an H100, counting which spills leave the cache by their reuse distance suggests
+that 104 of 256 KiB are fine. That isn't measured.
 """
 const RAISE_REGISTER_LIMIT = Ref(true)
 

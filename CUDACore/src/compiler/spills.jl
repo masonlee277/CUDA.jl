@@ -5,9 +5,8 @@
 # together, so the compiler policy can't know it when it chooses a limit. If the spills of a kernel
 # take too much of the cache, it is assembled again with more registers.
 
-# Bytes of the L1 cache that each warp needs for what it loads from elsewhere. Spills can take the
-# rest, up to half of the cache. `RAISE_REGISTER_LIMIT` says where these numbers are from.
-const LOADED_BY_WARP = 2048
+# the share of the L1 cache that spills can take. `RAISE_REGISTER_LIMIT` says where it is from.
+const SPILL_SHARE = 5 // 12
 
 # bytes of L1 cache in a streaming multiprocessor, where shared memory leaves it the most room
 function l1_cache_size(sm::SMVersion)
@@ -29,11 +28,8 @@ max_registers(warps_per_part) = min(8 * fld(REGISTERS_PER_PART, 8 * warps_per_pa
 const MIN_WARPS_PER_PART = warps_per_part(MAX_REGISTERS)
 
 # the bytes that a thread can spill, if as many warps run as fit with `registers` each
-function spill_budget(sm::SMVersion, registers)
-    warps = 4 * warps_per_part(registers)
-    cache = l1_cache_size(sm)
-    return max(min(cache / 2, cache - warps * LOADED_BY_WARP), 0) / (32 * warps)
-end
+spill_budget(sm::SMVersion, registers) =
+    fld(SPILL_SHARE * l1_cache_size(sm), 32 * 4 * warps_per_part(registers))
 
 # A higher register limit for a kernel that was assembled with `limit`, or `nothing` if its spills fit
 # in the cache. `log` is what `ptxas --verbose` reported about it.

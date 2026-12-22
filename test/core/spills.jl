@@ -11,14 +11,16 @@ report(registers, stack) =
     @test raise(sm"90a", 64, 104) === nothing
     @test raise(sm"90a", 64, 184) == 72
     @test raise(sm"100a", 72, 120) === nothing
-    # on a device with 64 KiB, less than half is too much if the warps need the rest
+    @test raise(sm"100a", 72, 128) == 80
+    # two kernels that were measured on a device with 64 KiB: the first is fastest with 64 registers,
+    # the second with 80 or more
+    @test raise(sm"75", 64, 24) === nothing
     @test raise(sm"75", 64, 72) == 72
     @test raise(sm"75", 72, 32) == 80
     @test raise(sm"75", 80, 8) === nothing
-    @test raise(sm"75", 128, 32) === nothing
     # fewer registers than allowed leave room for more warps
-    @test raise(sm"90a", 128, 240) === nothing
-    @test raise(sm"90a", 128, 240; registers=96) == 168
+    @test raise(sm"90a", 128, 200) === nothing
+    @test raise(sm"90a", 128, 200; registers=96) == 168
 
     # one or more warps less in each part, up to all registers that a thread can have
     @test raise(sm"90a", 64, 328) == 96
