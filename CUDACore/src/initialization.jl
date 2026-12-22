@@ -36,7 +36,6 @@ function __init__()
 
     Base.@atomic device_pools.pools = Union{Nothing,DevicePool}[]
 
-    STATIC_BLOCK_SHAPE[] = GPUCompiler.is_enabled("F57")
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
 
     register_reclaimable!(host_cache)
