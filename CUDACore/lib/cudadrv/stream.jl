@@ -402,35 +402,6 @@ function priority(s::CuStream)
 end
 
 
-## memory synchronization domains
-
-"""
-    CUDACore.mem_sync_domain!(stream::CuStream, domain::Integer)
-
-Launch kernels on `stream` in memory synchronization domain `domain`, counting from 0. A fence
-in a kernel then doesn't wait for writes by kernels in other domains. Devices before Hopper only
-have domain 0.
-
-Kernels that synchronize with each other while running, e.g. using atomics, need to be in the
-same domain. Ordering kernels using streams and events works across domains.
-"""
-function mem_sync_domain!(stream::CuStream, domain::Integer)
-    count = attribute(device(something(stream.ctx, context())), DEVICE_ATTRIBUTE_MEM_SYNC_DOMAIN_COUNT)
-    0 <= domain < count ||
-        throw(ArgumentError("There are $count memory synchronization domains, so domain $domain doesn't exist"))
-    count == 1 && return
-
-    value = Ref(CUstreamAttrValue(ntuple(_ -> 0x00, Val(64))))
-    cuStreamGetAttribute(stream, CU_STREAM_ATTRIBUTE_MEM_SYNC_DOMAIN_MAP, value)
-    GC.@preserve value begin
-        ptr = Base.unsafe_convert(Ptr{CUstreamAttrValue}, value)
-        ptr.memSyncDomainMap = CUlaunchMemSyncDomainMap(domain, value[].memSyncDomainMap.remote)
-    end
-    cuStreamSetAttribute(stream, CU_STREAM_ATTRIBUTE_MEM_SYNC_DOMAIN_MAP, value)
-    return
-end
-
-
 ## L2 access policy
 
 @enum_without_prefix visibility=:public CUaccessProperty CU_
