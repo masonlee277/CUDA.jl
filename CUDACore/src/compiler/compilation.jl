@@ -145,26 +145,14 @@ invoked before constructing `CUDACompilerConfig` in `cufunction_link`, `compile_
 `compile_ka_ptx`. Defaults to `nothing` (no policy override). Downstream packages may install a
 policy callback here to select per-kernel compiler options (e.g. `codegen`, `lsr`, `maxregs`,
 `prec_div`, `ftz`, `shared_recip`) without coupling model-specific names into `CUDA.jl`.
-
-A policy that goes by the name of a kernel also works for a wrapper, a structure whose only field is
-a function that takes the same arguments: `source` is then the method of that function.
 """
 const KERNEL_POLICY_HOOK      = Ref{Any}(nothing)
-
-# the method that `source` wraps, or `source` itself
-function without_wrapper(source::Core.MethodInstance)
-    ft, arguments... = source.specTypes.parameters
-    ft isa DataType && fieldcount(ft) == 1 || return source
-    f, tt = fieldtype(ft, 1), Tuple{arguments...}
-    f <: Function && Base.issingletontype(f) && hasmethod(f.instance, tt) || return source
-    return methodinstance(f, tt)
-end
 
 # the keywords to compile a kernel with, from those of the caller
 function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
     policy = KERNEL_POLICY_HOOK[]
     policy === nothing && return kw
-    chosen = policy(without_wrapper(source), kw)
+    chosen = policy(source, kw)
     get(kw, :maxregs, nothing) === nothing && RAISE_REGISTER_LIMIT[] || return chosen
     return merge((; raise_maxregs=true), chosen)
 end
@@ -191,6 +179,8 @@ active_kernel_cache() =
 
 const CUDACompilerConfig = CompilerConfig{PTXCompilerTarget, CUDACompilerParams}
 const AnyCUDAJob = CompilerJob{PTXCompilerTarget, <:AbstractCUDACompilerParams}
+# jobs of kernels, and not e.g. of callbacks for libraries, which have fewer parameters
+const CUDAKernelJob = CompilerJob{PTXCompilerTarget, CUDACompilerParams}
 
 # run the compiler in the world at the end of `__init__`, where the code precompiled for it
 # is still valid after packages loaded later invalidate methods it uses. only for our own

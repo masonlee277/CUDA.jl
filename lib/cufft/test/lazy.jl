@@ -274,6 +274,17 @@ end
     @test Array(Base.invokelatest(f)) ≈ 3 .* fft(x)
 end
 
+@testset "compiling callbacks" begin
+    # without calling cuFFT, so also where that doesn't support callbacks
+    load(x, i) = 2 * @inbounds(x[i])
+    store(y, i, element) = (@inbounds y[i] = 2element; nothing)
+    for T in (Float32, ComplexF32)
+        for W in (cuFFT.LoadWrapper{typeof(load),T,1}, cuFFT.StoreWrapper{typeof(store),T,1})
+            @test !isempty(cuFFT.compiled_callback(W).code)
+        end
+    end
+end
+
 @testset "fallbacks" begin
     x = rand(ComplexF32, 64, 8)
     w = rand(Float32, 64)
