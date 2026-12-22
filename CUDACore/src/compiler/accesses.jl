@@ -197,14 +197,15 @@ function attribute_assembly!(analysis::AccessAnalysis, call::LLVM.CallBase, asm:
     occursin(r"call|fence|membar", code) && return false
     occursin('[', code) || return true
 
-    instruction = match(r"^(ld|st)\.global[^;\[]*\[\$(\d+)[^;\[]*;$", code)
+    # (an instruction that orders other accesses has that in front of the address space)
+    instruction = match(r"^(ld|st|red)\.global[^;\[]*\[\$(\d+)[^;\[]*;$", code)
     instruction === nothing && return false
     # operands are numbered starting with the outputs
     address = parse(Int, instruction[2]) - count('=', constraints) + 1
-    is_load = instruction[1] == "ld"
+    kind = instruction[1]
     args = LLVM.arguments(call)
     return address in eachindex(args) &&
-           attribute!(analysis, args[address]; reads=is_load, writes=!is_load)
+           attribute!(analysis, args[address]; reads = kind != "st", writes = kind != "ld")
 end
 
 # the results are passed on to `emit_ptx` as metadata of the module, with a character for each
