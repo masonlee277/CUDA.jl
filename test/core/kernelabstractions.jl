@@ -54,9 +54,10 @@ end
     kernel(output, arg; ndrange=length(output))
     synchronize()
 
-    # XXX: KernelAbstractions' launcher converts the arguments twice: to compile the
-    #      kernel (`KI.argconvert`), and again when launching it (`KI.launch`)
-    @test_broken counter[] == 1
+    # without `KA.supports_launch_converted`, KernelAbstractions' launcher converts the arguments
+    # twice: to compile the kernel (`KI.argconvert`), and again when launching it (`KI.launch`)
+    converts_twice = !isdefined(KA, :supports_launch_converted)
+    @test counter[] == 1 broken=converts_twice
     @test Array(output) == collect(1:257)
 
     counter[] = 0
@@ -65,7 +66,7 @@ end
     broadcast_output .= broadcast_input .+ KAConversionHost(2f0, counter)
     synchronize()
 
-    @test_broken counter[] == 1
+    @test counter[] == 1 broken=converts_twice
     @test Array(broadcast_output) == fill(3f0, 257)
 end
 
@@ -388,7 +389,7 @@ end
 
     # 56-array KA kernel with 3 read-only duplicates (like advecting velocity + model fields)
     # respecializes to AliasPartition with !noalias, selective ld.global.nc, sound write-read
-    # hazard when output is duplicated, CUDA.capture compatibility, and 0 extra host allocs
+    # hazard when output is duplicated, CUDA.capture compatibility, and no extra host allocation
     out56 = CUDA.zeros(Float32, 32)
     u56 = CUDA.fill(2f0, 32)
     v56 = CUDA.fill(3f0, 32)
@@ -401,13 +402,15 @@ end
     k56(out56, adv56, fields56, tbl56; ndrange=32)
     @test all(==(24f0), Array(out56))
 
-    # both the default ALL_DISJOINT_KEY and respecialized AliasPartition cubins eliminate the
-    # dead store and emit selective ld.global.nc for @Const(tbl)
+    # every cubin eliminates the dead store and emits selective ld.global.nc for @Const(tbl).
+    # a launch that converts its arguments first compiles only the one with the AliasPartition;
+    # otherwise there is one with the default ALL_DISJOINT_KEY, too
     k56_ir = sprint(io -> CUDA.@device_code_llvm io=io raw=true debuginfo=:none k56(out56, adv56, fields56, tbl56; ndrange=32))
     @test occursin("!noalias", k56_ir)
     @test !occursin("store float 1.000000e+00", k56_ir)
     k56_ptx = sprint(io -> CUDA.@device_code_ptx io=io k56(out56, adv56, fields56, tbl56; ndrange=32))
-    @test length(collect(eachmatch(r"ld\.global\.nc\.", k56_ptx))) == 2
+    @test occursin(".entry ", k56_ptx)
+    @test count("ld.global.nc.", k56_ptx) == count(".entry ", k56_ptx)
 
     # adversarial: output aliased with adv.u and fields.u preserves write-then-read hazard
     fill!(out56, 0f0)
@@ -423,9 +426,12 @@ end
     CUDA.launch(CUDA.instantiate(g_dup56))
     @test all(==(24f0), Array(out56))
 
-    # steady-state host allocations on 56-array duplicate-pointer KA kernel: no extra allocs
+    # steady-state host allocations on 56-array duplicate-pointer KA kernel: no more of them than
+    # without aliasing. `cufunction_as` allocates two objects with the compiler options to look up
+    # the kernel, and each holds the AliasPartition, so these two may be larger
     run_ka56(kern, o, a56, f56, t56) = (kern(o, a56, f56, t56; ndrange=32); nothing)
     alloc56 = Dict{Bool,Int}()
+    bytes56 = Dict{Bool,Int}()
     old_aliasing56 = CUDACore.ARGUMENT_ALIASING[]
     try
         for flag in (false, true)
@@ -433,12 +439,14 @@ end
             run_ka56(k56, out56, adv56, fields56, tbl56)
             run_ka56(k56, out56, adv56, fields56, tbl56)
             CUDA.synchronize()
-            alloc56[flag] = @allocated run_ka56(k56, out56, adv56, fields56, tbl56)
+            alloc56[flag] = @allocations run_ka56(k56, out56, adv56, fields56, tbl56)
+            bytes56[flag] = @allocated run_ka56(k56, out56, adv56, fields56, tbl56)
         end
     finally
         CUDACore.ARGUMENT_ALIASING[] = old_aliasing56
     end
     @test alloc56[true] <= alloc56[false]
+    @test bytes56[true] < bytes56[false] + 3 * sizeof(CUDACore.AliasPartition)
 
     # >=40 heterogeneous argument types compute default_alias_key with 0 host allocations
     let vecT = typeof(cudaconvert(a)),
