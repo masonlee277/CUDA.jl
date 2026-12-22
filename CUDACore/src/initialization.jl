@@ -32,6 +32,13 @@ function functional(show_reason::Bool=false)
 end
 
 function __init__()
+    initialize_runtime()
+
+    # also without a usable device, so that code compiled for one ahead of time is the same
+    GPUCompiler.freeze!(initialization_world)
+end
+
+function initialize_runtime()
     precompiling = ccall(:jl_generating_output, Cint, ()) != 0
 
     Base.@atomic device_pools.pools = Union{Nothing,DevicePool}[]
@@ -203,8 +210,6 @@ function __init__()
             end
         end
     end
-
-    GPUCompiler.freeze!(initialization_world)
 
     _initialized[] = true
 end

@@ -157,6 +157,26 @@ function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
     return merge((; raise_maxregs=true), chosen)
 end
 
+"""
+    CUDACore.KERNEL_CACHE
+
+Optional cache of compiled kernels that outlives the session, or `nothing` (the default). It is
+used when a kernel is in neither Julia's code cache nor a package image, and never while
+precompiling. A cache is a named tuple of functions, called with `cufunction_lock` held unless
+noted otherwise:
+
+- `lookup(job) -> Union{Nothing,CUDACompilerResults}`: the results of an earlier compilation of
+  `job`, which then skips code generation. Return the same object for later lookups, as it also
+  holds the kernel handles of this session.
+- `store(job, results)`: keep the results of a compilation. The job may be looked up again.
+- `assemble(f, job, asm, needs_cudadevrt) -> Vector{UInt8}`: the image for the PTX code `asm`,
+  calling `f()` to run `ptxas` and `nvlink`. Called without the lock.
+"""
+const KERNEL_CACHE = Ref{Any}(nothing)
+
+active_kernel_cache() =
+    ccall(:jl_generating_output, Cint, ()) == 1 ? nothing : KERNEL_CACHE[]
+
 const CUDACompilerConfig = CompilerConfig{PTXCompilerTarget, CUDACompilerParams}
 const AnyCUDAJob = CompilerJob{PTXCompilerTarget, <:AbstractCUDACompilerParams}
 
@@ -907,6 +927,11 @@ end
         if res !== nothing && res.image !== nothing
             return res
         end
+        cache = active_kernel_cache()
+        if cache !== nothing
+            res = cache.lookup(job)::Union{Nothing,CUDACompilerResults}
+            res === nothing || return res
+        end
         assembled = get(assembling_jobs, job, nothing)
         assembled === nothing && return compile_and_store(job)
         # the other task may fail, in which case we compile the job ourselves
@@ -924,9 +949,12 @@ end
     try
         # when the lock is held reentrantly, this keeps it held and assembles under it
         unlock(cufunction_lock)
+        cache = active_kernel_cache()
         t0 = time_ns()
         image = try
-            assemble(job, ptx.asm, ptx.needs_cudadevrt)
+            run_tools() = assemble(job, ptx.asm, ptx.needs_cudadevrt)
+            cache === nothing ? run_tools() :
+                cache.assemble(run_tools, job, ptx.asm, ptx.needs_cudadevrt)::Vector{UInt8}
         finally
             # (not counting the wait for the lock)
             compile_time += time_ns() - t0
@@ -946,6 +974,7 @@ end
         res.param_spill = plan === nothing || isempty(plan.spilled) ? nothing : plan
         res.param_spill === nothing || log_param_spill(job, res.param_spill)
         res.image = image
+        cache === nothing || cache.store(job, res)
         return res
     finally
         delete!(assembling_jobs, job)
