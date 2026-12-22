@@ -831,20 +831,30 @@ function ptxas_options(@nospecialize(job::CompilerJob), rdc::Bool)
     return options
 end
 
-# `nvdisasm` takes most of a second to start, so what it says is kept for other sessions. `key` is all
-# that the text depends on.
-function kept_machine_code(disassemble, key)
-    directory = joinpath(first(DEPOT_PATH), "scratchspaces",
-                         string(Base.PkgId(@__MODULE__).uuid), "machine_code")
+# `nvdisasm` takes most of a second to start, so what it says is kept for other sessions: the last
+# `limit` texts. `key` is all that a text depends on.
+function kept_machine_code(disassemble, key; limit=1000,
+                           directory=joinpath(first(DEPOT_PATH), "scratchspaces",
+                                              string(Base.PkgId(@__MODULE__).uuid), "machine_code"))
     path = joinpath(directory, join(string(hash(key, seed); base=62) for seed in UInt.((0, 1))))
-    isfile(path) && return read(path, String)
-    code = disassemble()
     try
-        mkpath(directory)
-        # (other processes only see complete files)
-        temporary = tempname(directory; cleanup=false)
-        write(temporary, code)
-        mv(temporary, path; force=true)
+        return read(path, String)
+    catch err
+        err isa SystemError || rethrow()
+    end
+    code = disassemble()    # (fails if a process does)
+    try
+        # other processes that read or write the same file only see complete ones
+        temporary = tempname(mkpath(directory); cleanup=false)
+        try
+            write(temporary, code)
+            Base.Filesystem.rename(temporary, path)
+        finally
+            rm(temporary; force=true)
+        end
+        files = readdir(directory; join=true)
+        length(files) > limit && foreach(file -> rm(file; force=true),
+                                         sort!(files; by=mtime)[1:end-limit])
     catch err
         err isa Union{SystemError,Base.IOError} || rethrow()
         @debug "Could not keep machine code" exception=err

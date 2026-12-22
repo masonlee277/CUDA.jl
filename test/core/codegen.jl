@@ -327,11 +327,22 @@ end
         sum = only(findall(contains(opcode), lines))
         @test endswith(lines[findprev(contains("//## File"), lines, sum)], ", line 12")
     end
-    # the text is kept for everything that it depends on
-    key = ("test", rand(UInt128))
-    @test CUDACore.kept_machine_code(() -> "first", key) == "first"
-    @test CUDACore.kept_machine_code(() -> "second", key) == "first"
-    @test CUDACore.kept_machine_code(() -> "third", (key, 1)) == "third"
+    # the text is kept for everything that it depends on, unless something fails
+    mktempdir() do directory
+        kept(text, key; kwargs...) = CUDACore.kept_machine_code(() -> text, key; directory, kwargs...)
+        @test_throws ErrorException CUDACore.kept_machine_code(() -> error(), 1; directory)
+        @test isempty(readdir(directory))
+        @test kept("first", 1) == kept("second", 1) == "first"
+        @test kept("third", (1, 1)) == "third"
+        # only the last ones, and nothing else is left behind
+        for key in 2:5
+            kept("text", key; limit=3)
+        end
+        @test length(readdir(directory)) == 3
+        @test kept("again", 1; limit=3) == "again"
+        # by several tasks at once
+        @test all(==("a"^10^6), asyncmap(_ -> kept("a"^10^6, 6), 1:20))
+    end
     # a function that is linked later
     @test occursin("CALL", code(".extern .func (.param .b32 func_retval0) other(.param .b32 other_param_0)", """
         { .param .b32 p; .param .b32 r;
