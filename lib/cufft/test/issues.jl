@@ -161,6 +161,23 @@ end
     @test_logs CUDACore.unsafe_free!(p)
 end
 
+@testset "inputs that plans don't convert" begin
+    # these used to recurse until the stack overflowed
+    X = rand(ComplexF32, 4, 4, 4)
+    d_X = CuArray(X)
+    d_R = CuArray(real(X))
+    for p in (plan_fft!(d_X), plan_ifft!(d_X), inv(plan_fft!(d_X)))
+        @test_throws "CuArray{ComplexF32}, or use an out-of-place plan" p * d_R
+        @test_throws "CuArray{ComplexF32}, or use an out-of-place plan" p \ d_R
+    end
+    @test Array(d_R) == real(X)
+
+    for p in (plan_fft!(d_X), plan_fft(d_X)), x in (X, PermutedDimsArray(d_X, (2, 1, 3)))
+        @test_throws ArgumentError p * x
+        @test_throws ArgumentError p \ x
+    end
+end
+
 @testset "CUDA.jl#2641" begin
     # transforms whose batch dimensions aren't adjacent run on a permuted copy
     X = rand(ComplexF32, 4, 5, 6)

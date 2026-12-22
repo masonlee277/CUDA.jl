@@ -414,3 +414,12 @@ function Base.:(*)(p::CuFFTPlan{T,S,K,false}, x::StridedCuArray{S1,M}) where {T,
     assert_applicable(p, x)
     transform!(CuArray{T,M}(undef, p.output_size), p, x)
 end
+
+# the fallback of AbstractFFTs.jl converts other inputs to an `Array` and calls `*` again,
+# which would never end, as cuFFT plans don't apply to an `Array` either
+function Base.:(*)(p::CuFFTPlan{T,S,K,inplace}, x::AbstractArray) where {T,S,K,inplace}
+    throw(ArgumentError(string("CuFFT ",
+                               inplace ? "in-place" : "out-of-place",
+                               " plan applied to ", summary(x), "; convert it to a ",
+                               inplace ? "CuArray{$S}, or use an out-of-place plan" : "CuArray")))
+end
