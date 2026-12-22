@@ -36,6 +36,8 @@ function __init__()
 
     Base.@atomic device_pools.pools = Union{Nothing,DevicePool}[]
 
+    CONSTANT_ARGUMENTS[] = !any(name -> strip(name) == "F18", eachsplit(GPUCompiler.default_disabled(), ','))
+
     register_reclaimable!(host_cache)
     register_reclaimable!(unified_cache)
     register_reclaimable!(resource_holds)

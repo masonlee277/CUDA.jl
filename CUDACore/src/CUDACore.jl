@@ -134,6 +134,7 @@ end
 include("compiler/compilation.jl")
 include("compiler/execution.jl")
 include("compiler/aliasing.jl")
+include("compiler/constant_args.jl")
 include("compiler/exceptions.jl")
 
 # aligned row-padded GPU arrays for automatic CoarsenedIndex vectorization

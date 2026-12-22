@@ -279,8 +279,9 @@ if isdefined(KA, :supports_launch_converted)
         all_args = (converted_ctx, constified_args...)
         akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
         clustersize = _resolve_clustersize(backend, kwargs)
+        constants = CUDACore.constant_arguments(cf, compiled_tt, constified_args)
         kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, akw.alias_key, clustersize;
-                                     alias_streaming_mask=akw.alias_streaming_mask, name, kwargs...)
+                                     alias_streaming_mask=akw.alias_streaming_mask, constants, name, kwargs...)
         return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
     end
 
@@ -332,6 +333,7 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
     source = CUDACore.methodinstance(typeof(cf), compiled_tt)
     bk_kw = (; always_inline=backend.always_inline, fastmath=backend.fastmath, rdc=backend.rdc,
+               constants=CUDACore.constant_arguments(cf, compiled_tt, constified),
                maxthreads=length(KA.workitems(iterspace)))
     raw_kw = merge(bk_kw, akw, values(kwargs))
     if backend.maxregs !== nothing && !haskey(values(kwargs), :maxregs)

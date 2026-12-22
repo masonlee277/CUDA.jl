@@ -63,6 +63,8 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_streaming_mask::UInt64 = 0
     # whether to emit `ld.global[.nc].L2::256B` on unit-stride read-only loads (`sm_90+`)
     alias_l2_256b::Bool = false
+    # the arguments to compile the kernel for, as `ConstantArguments`, or nothing
+    constants::Any = nothing
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -74,6 +76,7 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_invariant, h)
     h = hash(params.alias_streaming_mask, h)
     h = hash(params.alias_l2_256b, h)
+    h = hash(params.constants, h)
 
     return h
 end
@@ -378,6 +381,7 @@ end
                                          alias_invariant::Bool=false,
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
+                                         constants=nothing,
                                          clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
@@ -484,7 +488,7 @@ end
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant,
                                   alias_streaming_mask=UInt64(alias_streaming_mask),
-                                  alias_l2_256b)
+                                  alias_l2_256b, constants)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
