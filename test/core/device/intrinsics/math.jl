@@ -94,6 +94,21 @@ using SpecialFunctions
         end
     end
 
+    @testset "fractional part ($T)" for T in (Float32, Float64)
+        xs = T[0, -0.0, 0.25, -0.25, 1, -1, 2.75, -2.75, 1e6 + 0.5, floatmax(T), Inf, -Inf, NaN]
+        @test testf(x -> rem.(x, one(eltype(x))), xs)
+        @test testf(x -> mod.(x, one(eltype(x))), xs)
+    end
+
+    @testset "clamp ($T)" for T in (Float16, Float32, Float64)
+        xs = T[-Inf, -2, -1, -0.0, 0, 0.5, 1, 2, Inf, NaN]
+        @test testf(x -> clamp.(x, -one(eltype(x)), one(eltype(x))), xs)
+        @test testf(x -> clamp.(x, 0, 1), xs)
+        # bounds in the wrong order, and zeros of either sign
+        @test testf(x -> clamp.(x, one(eltype(x)), -one(eltype(x))), xs)
+        @test testf(x -> signbit.(clamp.(x, zero(eltype(x)), one(eltype(x)))), xs)
+    end
+
     @testset "literal powers ($T)" for T in (Float32, Float64)
         xs = T[1.1, -1.7, 0.3, 123.4, -0.01, 3]
         exact(x, n) = T(big(x)^n)
