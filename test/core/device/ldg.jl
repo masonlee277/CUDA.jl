@@ -324,4 +324,58 @@ end
     end
 end
 
+@testset "L2 discards" begin
+    # 32-bit elements, of which every thread discards a line
+    function discard_kernel!(xs)
+        line = threadIdx().x + (blockIdx().x - 1i32) * blockDim().x
+        first = (line - 1i32) * Int32(CUDACore.L2_DISCARD_BYTES ÷ 4) + 1i32
+        first <= length(xs) && CUDACore.unsafe_discard!(pointer(xs, first))
+        return
+    end
+
+    # the contents are undefined afterwards, until they are written again
+    xs = CUDA.ones(Float32, 1024)
+    if UInt(pointer(xs)) % CUDACore.L2_DISCARD_BYTES == 0
+        @cuda threads=32 discard_kernel!(xs)
+        xs .= 2
+        @test all(==(2), Array(xs))
+    end
+
+    ptxas = CUDACore.CUDA_Compiler.ptxas_path
+    for (arch_ver, ptxas_arch) in ((v"7.5", "sm_75"), (v"8.0", "sm_80"), (v"9.0", "sm_90"))
+        ptx = sprint(io -> CUDA.code_ptx(io, discard_kernel!, Tuple{CuDeviceVector{Float32,AS.Global}};
+                                         arch=arch_ver, kernel=true, raw=true, dump_module=true))
+        @test occursin("discard.global.L2", ptx) == (arch_ver >= v"8.0")
+        mktempdir() do dir
+            write(joinpath(dir, "kernel.ptx"), ptx)
+            @test success(`$ptxas -arch=$ptxas_arch $(joinpath(dir, "kernel.ptx")) -o $(joinpath(dir, "kernel.cubin"))`)
+        end
+    end
+end
+
+end
+
+# a device array that does not store element `i` at position `i`
+struct RowMajorDeviceMatrix{T} <: AbstractMatrix{T}
+    ptr::Core.LLVMPtr{T,CUDACore.AS.Global}
+    dims::Dims{2}
+end
+Base.size(a::RowMajorDeviceMatrix) = a.dims
+Base.pointer(a::RowMajorDeviceMatrix) = a.ptr
+Base.getindex(a::CUDACore.ConstDeviceArray{T,2,<:Any,<:RowMajorDeviceMatrix{T}}, i::Integer, j::Integer) where {T} =
+    CUDACore.unsafe_cached_load(a.a.ptr, (i - 1) * size(a, 2) + j, Val(sizeof(T)))
+
+@testset "linear indices of a ConstDeviceArray" begin
+    function copy_const(y, ptr, dims)
+        a = CUDACore.ConstDeviceArray{Float32,2,CUDACore.AS.Global,RowMajorDeviceMatrix{Float32}}(RowMajorDeviceMatrix(ptr, dims))
+        i = threadIdx().x
+        @inbounds y[i] = a[i]
+        return
+    end
+
+    x = reshape(Float32.(1:15), 3, 5)
+    stored = CuArray(permutedims(x))
+    y = CUDA.zeros(Float32, 15)
+    @cuda threads=15 copy_const(y, pointer(cudaconvert(stored)), size(x))
+    @test Array(y) == vec(x)
 end

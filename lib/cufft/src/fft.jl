@@ -57,6 +57,8 @@ mutable struct CuFFTPlan{T<:cufftNumber,S<:cufftNumber,K,inplace,N,R} <: Plan{S}
     # permutation of the dimensions into a layout cuFFT can batch, or `nothing`
     perm::Union{Nothing,NTuple{N,Int}}
     workspace_size::Int
+    # whether an out-of-place complex-to-real transform may overwrite its input
+    destroy_input::Bool
     # a plan can be shared by tasks, which execute it on their own streams. this lock
     # serializes configuring the handle's stream and work area with enqueueing the
     # transform; every execution uses its own work area, so the kernels may overlap.
@@ -64,7 +66,7 @@ mutable struct CuFFTPlan{T<:cufftNumber,S<:cufftNumber,K,inplace,N,R} <: Plan{S}
     pinv::ScaledPlan{T}         # required by AbstractFFTs API, will be defined by AbstractFFTs if needed
 
     function CuFFTPlan{T,S,K,inplace,N,R}(input_size::NTuple{N,Int}, output_size::NTuple{N,Int},
-                                          region::NTuple{R,Int}
+                                          region::NTuple{R,Int}; destroy_input::Bool=false
                                           ) where {T<:cufftNumber,S<:cufftNumber,K,inplace,N,R}
         abs(K) == 1 || throw(ArgumentError("FFT direction must be either -1 (forward) or +1 (inverse)"))
         inplace isa Bool || throw(ArgumentError("FFT inplace argument must be a Bool"))
@@ -81,7 +83,7 @@ mutable struct CuFFTPlan{T<:cufftNumber,S<:cufftNumber,K,inplace,N,R} <: Plan{S}
         workspace_size = Ref{Csize_t}()
         cufftGetSize(handle, workspace_size)
         p = new{T,S,K,inplace,N,R}(handle, context(), input_size, output_size, region, perm,
-                                   Int(workspace_size[]), ReentrantLock())
+                                   Int(workspace_size[]), destroy_input, ReentrantLock())
         resource_finalizer(unsafe_free!, p; blocking=false)
         p
     end
@@ -130,11 +132,12 @@ Base.size(p::CuFFTPlan) = p.input_size
 ## plan methods
 
 # AbstractFFTs.jl passes planner keyword arguments, such as FFTW's `flags` and `timelimit`,
-# on to `plan_*` methods. cuFFT has no such options, so they are accepted and ignored. That
-# includes FFTW.PRESERVE_INPUT, which holds anyway: out-of-place complex-to-real transforms
-# operate on a copy of the input. Every method needs the `kwargs...`: a method without
-# keyword arguments is not considered for a call that passes some, which then ends up in a
-# less specific method that does, e.g., FFTW's or the generic ones from AbstractFFTs.jl.
+# on to `plan_*` methods. cuFFT has no such options, so they are accepted and ignored. The
+# exception is FFTW.DESTROY_INPUT for `plan_brfft`: out-of-place complex-to-real transforms
+# operate on a copy of the input unless `flags` contains it. Every method needs the
+# `kwargs...`: a method without keyword arguments is not considered for a call that passes
+# some, which then ends up in a less specific method that does, e.g., FFTW's or the generic
+# ones from AbstractFFTs.jl.
 
 # promote to a complex floating-point type (out-of-place only),
 # so implementations only need Complex{Float} methods
@@ -277,15 +280,19 @@ Base.@constprop :aggressive function plan_brfft(X::StridedCuArray{T,N}, d::Integ
     plan_brfft(X, d, region; kwargs...)
 end
 
-function plan_brfft(X::StridedCuArray{T,N}, d::Integer, region::NTuple{R,Int}; kwargs...) where {T<:cufftComplexes,N,R}
+const FFTW_DESTROY_INPUT = UInt32(1 << 0)
+
+function plan_brfft(X::StridedCuArray{T,N}, d::Integer, region::NTuple{R,Int};
+                    flags::Integer=0, kwargs...) where {T<:cufftComplexes,N,R}
     K = CUFFT_INVERSE
     inplace = false
     region = ensure_strictly_increasing(region)
 
     xdims = size(X)
     ydims = Base.setindex(xdims, d, region[1])
+    destroy_input = flags & FFTW_DESTROY_INPUT != 0
 
-    CuFFTPlan{real(T),T,K,inplace,N,R}(xdims, ydims, region)
+    CuFFTPlan{real(T),T,K,inplace,N,R}(xdims, ydims, region; destroy_input)
 end
 
 
@@ -361,7 +368,8 @@ function transform!(y::StridedCuArray{T}, p::CuFFTPlan{T,S,K,inplace}, x::Stride
         else
             # out-of-place complex-to-real transforms overwrite their input, and inputs that
             # may overlap the output need a snapshot
-            z = T<:Real || !(x isa DenseCuArray{S}) || Base.mightalias(x, y) ? copy1(S, x) : x
+            snapshot = T<:Real && !p.destroy_input
+            z = snapshot || !(x isa DenseCuArray{S}) || Base.mightalias(x, y) ? copy1(S, x) : x
             w = y isa DenseCuArray ? y : CuArray{T}(undef, p.output_size)
         end
         execute!(p, z, w)

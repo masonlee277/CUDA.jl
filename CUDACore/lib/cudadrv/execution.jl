@@ -38,8 +38,8 @@ end
 
 """
     launch(f::CuFunction; args...; blocks::CuDim=1, threads::CuDim=1,
-           clustersize::CuDim=1, cooperative=false, dependent=false,
-           shmem=0, stream=stream())
+           clustersize::CuDim=1, cluster_scheduling=:default, nonportable_clusters=false,
+           cooperative=false, dependent=false, shmem=0, stream=stream())
 
 Low-level call to launch a CUDA function `f` on the GPU, using `blocks` and `threads` as
 respectively the grid and block configuration. Dynamic shared memory is allocated according
@@ -47,6 +47,12 @@ to `shmem`, and the kernel is launched on stream `stream`. If `clustersize > 1` 
 capability is `>= 9.0`, [thread block clusters](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#thread-block-clusters)
 are launched. If `clustersize > 1` and compute capability is `< 9.0`, an error is thrown, as
 thread block clusters are not supported.
+
+How clusters are distributed over the device can be controlled with `cluster_scheduling`:
+`:spread` puts the blocks of a cluster on as many SMs as possible, `:load_balancing` fills
+SMs first, and `:shared_memory_locality` (on Rubin GPUs) picks SMs with fast access to each
+other's shared memory. Clusters of more than 8 blocks don't fit every GPU, and are only launched with
+`nonportable_clusters=true`.
 
 Setting `dependent=true` marks this as a programmatically dependent launch, allowing it to
 overlap with the preceding kernel in `stream`. The preceding kernel should call
@@ -76,11 +82,15 @@ end
 # most kernels), as none of this depends on them
 @noinline function launch_packed(f::CuFunction, kernelParams::Ptr{Ptr{Cvoid}};
                                  blocks::CuDim=1, threads::CuDim=1, clustersize::CuDim=1,
+                                 cluster_scheduling::Symbol=:default,
+                                 nonportable_clusters::Bool=false,
                                  cooperative::Bool=false, dependent::Bool=false,
                                  shmem::Integer=0, stream::CuStream=stream())
     blockdim = CuDim3(blocks)
     threaddim = CuDim3(threads)
     clusterdim = CuDim3(clustersize)
+    clusters = clusterdim.x != 1 || clusterdim.y != 1 || clusterdim.z != 1
+    scheduling = cluster_scheduling_policy(cluster_scheduling)
 
     # cover the 32-bit word that 8- and 16-bit atomics operate on (see `pool_alloc`)
     shmem = cld(shmem, 4) * 4
@@ -94,7 +104,7 @@ end
 
     if driver_version() < v"11.8"
         # cuLaunchKernelEx and its launch attributes require CUDA 11.8.
-        if clusterdim.x != 1 || clusterdim.y != 1 || clusterdim.z != 1
+        if clusters
             error("Thread block clusters require CUDA 11.8 or higher")
         end
         try
@@ -117,7 +127,11 @@ end
         return
     end
 
-    attributes = Ref{NTuple{3,CUlaunchAttribute}}()
+    if clusters && nonportable_clusters
+        cuFuncSetAttribute(f, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1)
+    end
+
+    attributes = Ref{NTuple{4,CUlaunchAttribute}}()
     GC.@preserve attributes stream begin
         attributes_ptr = Base.unsafe_convert(Ptr{CUlaunchAttribute}, attributes)
         num_attributes = 0
@@ -127,12 +141,18 @@ end
             attribute.value.cooperative = 1
             num_attributes += 1
         end
-        if clusterdim.x != 1 || clusterdim.y != 1 || clusterdim.z != 1
+        if clusters
             attribute = attributes_ptr + num_attributes * sizeof(CUlaunchAttribute)
             attribute.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
             attribute.value.clusterDim.x = clusterdim.x
             attribute.value.clusterDim.y = clusterdim.y
             attribute.value.clusterDim.z = clusterdim.z
+            num_attributes += 1
+        end
+        if clusters && scheduling != CU_CLUSTER_SCHEDULING_POLICY_DEFAULT
+            attribute = attributes_ptr + num_attributes * sizeof(CUlaunchAttribute)
+            attribute.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
+            attribute.value.clusterSchedulingPolicyPreference = scheduling
             num_attributes += 1
         end
         if dependent
@@ -153,6 +173,14 @@ end
             diagnose_launch_failure(f, err; blockdim, threaddim, clusterdim, shmem)
         end
     end
+end
+
+function cluster_scheduling_policy(policy::Symbol)
+    policy === :default && return CU_CLUSTER_SCHEDULING_POLICY_DEFAULT
+    policy === :spread && return CU_CLUSTER_SCHEDULING_POLICY_SPREAD
+    policy === :load_balancing && return CU_CLUSTER_SCHEDULING_POLICY_LOAD_BALANCING
+    policy === :shared_memory_locality && return CU_CLUSTER_SCHEDULING_POLICY_RUBIN_DSMEM_LOCALITY
+    throw(ArgumentError("`cluster_scheduling` must be :default, :spread, :load_balancing or :shared_memory_locality, got :$policy"))
 end
 
 @noinline function diagnose_launch_failure(f::CuFunction, err; blockdim, threaddim,

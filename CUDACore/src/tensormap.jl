@@ -132,6 +132,18 @@ struct CuTensorMap3D{T, P}
     oob_fill::CUtensorMapFloatOOBfill
 end
 
+# Call `f` with a pointer to a new tensor map, and return the tensor map and the result of `f`. The driver wants it at
+# a multiple of 64 bytes (and C compilers, of 128), but `Ref` aligns to 16.
+function with_aligned_tensormap(f)
+    buffer = Vector{UInt8}(undef, sizeof(CUtensorMap) + 128)
+    GC.@preserve buffer begin
+        ptr = pointer(buffer)
+        tensormap = Ptr{CUtensorMap}(ptr + mod(-UInt(ptr), UInt(128)))
+        result = f(tensormap)
+        return unsafe_load(tensormap), result
+    end
+end
+
 function _encode_tensormap_3d(::Type{T}, parent::P,
                               gdims::NTuple{3, UInt64},
                               gstrides::NTuple{2, UInt64},
@@ -143,17 +155,16 @@ function _encode_tensormap_3d(::Type{T}, parent::P,
     bdims = (UInt32(box_dims[1]), UInt32(box_dims[2]), UInt32(box_dims[3]))
     estrides = (UInt32(element_strides[1]), UInt32(element_strides[2]), UInt32(element_strides[3]))
 
-    desc_ref = Ref{CUtensorMap}()
     gdims_arr = UInt64[gdims[1], gdims[2], gdims[3]]
     gstrides_arr = UInt64[gstrides[1], gstrides[2]]
     bdims_arr = UInt32[bdims[1], bdims[2], bdims[3]]
     estrides_arr = UInt32[estrides[1], estrides[2], estrides[3]]
 
-    GC.@preserve parent desc_ref gdims_arr gstrides_arr bdims_arr estrides_arr begin
+    desc, _ = GC.@preserve parent gdims_arr gstrides_arr bdims_arr estrides_arr with_aligned_tensormap() do tensormap
         ptr = _tma_device_ptr(pointer(parent))
         validate_tensormap_3d_contract(T, UInt64(ptr), gdims, gstrides, bdims, swizzle)
         cuTensorMapEncodeTiled(
-            desc_ref,
+            tensormap,
             _tma_datatype(T),
             UInt32(3),
             ptr,
@@ -167,7 +178,7 @@ function _encode_tensormap_3d(::Type{T}, parent::P,
             oob_fill
         )
     end
-    return CuTensorMap3D{T, P}(desc_ref[], parent, gdims, gstrides, bdims,
+    return CuTensorMap3D{T, P}(desc, parent, gdims, gstrides, bdims,
                                swizzle, l2_promotion, oob_fill)
 end
 

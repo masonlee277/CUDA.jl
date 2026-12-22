@@ -287,10 +287,13 @@ Base.IndexStyle(::Type{ConstDeviceArray{T,N,AS,A}}) where {T,N,AS,A} = IndexStyl
 Base.size(C::ConstDeviceArray) = size(C.a)
 Base.axes(C::ConstDeviceArray) = axes(C.a)
 Base.pointer(C::ConstDeviceArray) = pointer(C.a)
-Base.@propagate_inbounds Base.getindex(C::ConstDeviceArray{T}, i1::Integer) where {T} =
-    unsafe_cached_load(pointer(C.a), i1, Val(aligned_sizeof(T)))
-Base.@propagate_inbounds Base.getindex(C::ConstDeviceArray{T,N}, I::Vararg{Integer,N}) where {T,N} =
-    unsafe_cached_load(pointer(C.a), Base._to_linear_index(C.a, I...), Val(aligned_sizeof(T)))
+Base.@propagate_inbounds function Base.getindex(C::ConstDeviceArray{T,N,AS}, i1::Integer) where {T,N,AS}
+    # only arrays with linear indexing are known to store element `i` at position `i`
+    N == 1 || IndexStyle(C.a) isa IndexLinear || return C[CartesianIndices(C)[i1]]
+    return unsafe_cached_load(pointer(C.a), i1, Val(alignment(T, Val(AS))))
+end
+Base.@propagate_inbounds Base.getindex(C::ConstDeviceArray{T,N,AS}, I::Vararg{Integer,N}) where {T,N,AS} =
+    unsafe_cached_load(pointer(C.a), Base._to_linear_index(C.a, I...), Val(alignment(T, Val(AS))))
 
 # deprecated
 Base.@propagate_inbounds ldg(A::CuDeviceArray, i1::Integer) = const_arrayref(A, i1)

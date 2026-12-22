@@ -131,9 +131,12 @@ end
 @public Mem
 
 # compiler implementation
+include("compiler/spills.jl")
 include("compiler/compilation.jl")
 include("compiler/execution.jl")
 include("compiler/aliasing.jl")
+include("compiler/host_aliased_arg.jl")
+include("compiler/accesses.jl")
 include("compiler/exceptions.jl")
 
 # aligned row-padded GPU arrays for automatic CoarsenedIndex vectorization
