@@ -52,7 +52,8 @@ const ARGUMENT_L2_256B_LOADS = Ref(false)
     CUDACore.ARGUMENT_BOUNDS
 
 Whether to specialize kernels on the magnitude of the integers and array offsets in their
-arguments (see `ArgumentBounds`), so that most of these are computed in 32 bits.
+arguments (see `ArgumentBounds`), so that most of these are computed in 32 bits. Listing `F56`
+in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
 """
 const ARGUMENT_BOUNDS = Ref(true)
 

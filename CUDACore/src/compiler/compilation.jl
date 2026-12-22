@@ -98,10 +98,6 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     return h
 end
 
-# `AEOLUS_INFRA_DISABLE` is a comma-separated list of the optimizations to switch off, and is only
-# read when Julia starts
-infra_disabled(id) = id in strip.(split(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ','))
-
 """
     CUDACore.STATIC_BLOCK_SHAPE
 
