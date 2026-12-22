@@ -325,3 +325,28 @@ end
 end
 
 end
+
+# a device array that does not store element `i` at position `i`
+struct RowMajorDeviceMatrix{T} <: AbstractMatrix{T}
+    ptr::Core.LLVMPtr{T,CUDACore.AS.Global}
+    dims::Dims{2}
+end
+Base.size(a::RowMajorDeviceMatrix) = a.dims
+Base.pointer(a::RowMajorDeviceMatrix) = a.ptr
+Base.getindex(a::CUDACore.ConstDeviceArray{T,2,<:Any,<:RowMajorDeviceMatrix{T}}, i::Integer, j::Integer) where {T} =
+    CUDACore.unsafe_cached_load(a.a.ptr, (i - 1) * size(a, 2) + j, Val(sizeof(T)))
+
+@testset "linear indices of a ConstDeviceArray" begin
+    function copy_const(y, ptr, dims)
+        a = CUDACore.ConstDeviceArray{Float32,2,CUDACore.AS.Global,RowMajorDeviceMatrix{Float32}}(RowMajorDeviceMatrix(ptr, dims))
+        i = threadIdx().x
+        @inbounds y[i] = a[i]
+        return
+    end
+
+    x = reshape(Float32.(1:15), 3, 5)
+    stored = CuArray(permutedims(x))
+    y = CUDA.zeros(Float32, 15)
+    @cuda threads=15 copy_const(y, pointer(cudaconvert(stored)), size(x))
+    @test Array(y) == vec(x)
+end
