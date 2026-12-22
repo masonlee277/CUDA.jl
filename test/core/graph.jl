@@ -1261,3 +1261,23 @@ end
 
     CUDACore.cuStreamDestroy_v2(handle[])
 end
+
+@testset "scratch memory of reductions" begin
+    a = CuArray(rand(Int32(0):Int32(9), 100_000))
+    r = CUDA.zeros(Int, 1)
+    sum!(r, a)
+    # kept for the next reduction on the same stream
+    @test CUDA.@allocated(sum!(r, a)) == 0
+    @test GPUArrays.scratch_queue(CUDABackend()) === stream()
+
+    # not used by a graph, which can run while the task's next reductions do
+    graph = capture() do
+        @test GPUArrays.scratch_queue(CUDABackend()) === nothing
+        sum!(r, a)
+    end
+    exec = instantiate(graph)
+    a .= 1
+    launch(exec)
+    @test Array(r) == [100_000]
+    @test sum(a) == 100_000
+end
