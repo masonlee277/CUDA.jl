@@ -849,6 +849,122 @@ if CUDA.driver_version() >= v"12.3"
     @test length(graph) >= 3
 end
 
+@testset "add_dependency!" begin
+    a = CUDA.zeros(Float32, 4)
+    b = CUDA.zeros(Float32, 4)
+    a .+= 1; b .+= 2; b .= 2 .* a
+    synchronize()
+
+    # without the dependency, nothing orders the write of `a` and the read of it
+    graph = CuGraph()
+    (write_a,) = capture!(() -> (a .+= 1), graph)
+    (read_a,) = capture!(() -> (b .= 2 .* a), graph)
+    CUDACore.add_dependency!(graph, write_a => read_a)
+    launch(instantiate(graph))
+    @test Array(b) == fill(4f0, 4)
+
+    @test_throws CuError CUDACore.add_dependency!(graph, write_a => read_a)    # it exists already
+    @test_throws "same graph" CUDACore.add_dependency!(CuGraph(), write_a => read_a)
+    @test_throws "port" CUDACore.add_dependency!(graph, write_a => read_a; port=:start)
+    if CUDA.driver_version() >= v"12.3"
+        (independent,) = capture!(() -> (b .+= 0), graph; after=[read_a])
+        CUDACore.add_dependency!(graph, write_a => independent; port=:launch_order)
+        launch(instantiate(graph))
+        @test Array(b) == fill(6f0, 4)
+    end
+end
+
+@testset "conditional nodes" begin
+    function halve_until!(unfinished, x, counter, limit)
+        x[1] /= 2
+        counter[1] += 1
+        set_condition!(unfinished, x[1] > limit)
+        return
+    end
+    function choose!(is_odd, counter)
+        set_condition!(is_odd, isodd(counter[1]))
+        return
+    end
+
+    x = CuArray([100f0])
+    counter = CUDA.zeros(Int, 1)
+    odd = CUDA.zeros(Int, 1)
+
+    graph = CuGraph()
+    unfinished = CuGraphCondition(graph; default=true)
+    is_odd = CuGraphCondition(graph)
+    loop = capture_while!(graph, unfinished) do body
+        halved = capture!(body) do
+            @cuda halve_until!(unfinished, x, counter, 1f0)
+            @cuda choose!(is_odd, counter)
+        end
+        capture_if!(body, is_odd; after=halved) do branch
+            capture!(branch) do
+                odd .+= 1
+            end
+        end
+    end
+    capture!(graph; after=loop) do
+        x .*= 10
+    end
+
+    exec = instantiate(graph)
+    exec()
+    @test Array(x) == [100f0 / 2^7 * 10]
+    @test Array(counter) == [7]
+    @test Array(odd) == [4]
+
+    # conditions are reset by every launch
+    exec()
+    @test Array(x) == [100f0 / 2^7 * 10 / 2^3 * 10]
+    @test Array(counter) == [10]
+
+    other = CuGraph()
+    @test_throws ArgumentError capture_if!(identity, other, unfinished)
+end
+
+@testset "updates by the device" begin
+    function scale!(x, factor, runs)
+        x[1] *= factor
+        runs[1] += 1
+        return
+    end
+    # the next run of `scale!` uses the number of earlier ones plus 2, until `x` exceeds `limit`
+    function next_factor!(unfinished, node, offset, x, runs, limit)
+        set_argument!(node, offset, Float32(runs[1] + 2))
+        set_condition!(unfinished, x[1] < limit)
+        return
+    end
+
+    x = CuArray([1f0])
+    runs = CUDA.zeros(Int, 1)
+    scaling = capture(() -> @cuda scale!(x, 2f0, runs))
+    kernel = only(CUDACore.nodes(scaling))
+    params = Ref{CUDACore.CUDA_KERNEL_NODE_PARAMS}()
+    CUDACore.cuGraphKernelNodeGetParams_v2(kernel, params)
+    # the parameters are the state of the kernel, `x`, `factor` and `runs`
+    offset, bytes = Ref{Csize_t}(), Ref{Csize_t}()
+    CUDACore.cuFuncGetParamInfo(params[].func, 2, offset, bytes)
+    @test bytes[] == sizeof(Float32)
+
+    graph = CuGraph()
+    unfinished = CuGraphCondition(graph; default=true)
+    capture_while!(graph, unfinished) do body
+        scaled, copies = CUDACore.copy_operations!(body, scaling)
+        @test length(scaled) == 1
+        node = CUDACore.device_node(copies[kernel])
+        capture!(body; after=scaled) do
+            @cuda next_factor!(unfinished, node, offset[], x, runs, 1000f0)
+        end
+    end
+    exec = instantiate(graph)
+    upload(exec)
+    exec()
+    # 2 * 3 * 4 * 5 * 6 * 7 is the first product that exceeds 1000
+    @test Array(x) == [5040f0]
+    @test Array(runs) == [6]
+end
+
 @testset "update!" begin
     a = CUDA.zeros(Int, 4)
     b = CUDA.zeros(Int, 4)
@@ -929,6 +1045,22 @@ end
     @test ordered_reduction === nothing
     @test copy.reads == [range(a)] && copy.writes == copy.overwrites == [range(b)]
     @test isempty(set.reads) && set.writes == set.overwrites == [range(c)]
+
+    # copies of a kernel use the same memory, until the GPU can change their arguments
+    if CUDA.driver_version() >= v"12.4"
+        source = capture(() -> (@cuda threads=4 copy_kernel(a, b)))
+        body = Ref{CuGraphNode}()
+        graph = CuGraph()
+        capture_if!(graph, CuGraphCondition(graph)) do branch
+            _, copies = CUDACore.copy_operations!(branch, source)
+            body[] = only(values(copies))
+        end
+        conditional = only(CUDACore.nodes(graph))
+        @test CUDACore.memory_accesses(conditional) === nothing
+        @test CUDACore.memory_accesses(body[]).writes == [range(a)]
+        CUDACore.device_node(body[])
+        @test CUDACore.memory_accesses(body[]) === nothing
+    end
 end
 
 @testset "rewriting dependencies" begin
@@ -961,6 +1093,47 @@ end
     exec()
     @test Array(a) == fill(0, 4)
     @test Array(b) == fill(2, 4)
+end
+end
+
+if CUDA.driver_version() >= v"12.4"
+@testset "a loop that starts with a kernel" begin
+    function halve(condition, x, count, limit)
+        x[] /= 2
+        count[] += 1
+        set_condition!(condition, x[] > limit)
+        return
+    end
+    start(condition, x, limit) = (set_condition!(condition, x[] > limit); return)
+
+    x = CuArray([100f0])
+    count = CuArray([0])
+
+    graph = CuGraph()
+    condition = CuGraphCondition(graph)
+    first_node = capture!(graph) do
+        count .= 0
+        @cuda start(condition, x, 1f0)
+    end
+    loop = capture_while!(graph, condition; after=first_node) do body
+        capture!(body) do
+            @cuda halve(condition, x, count, 1f0)
+        end
+    end
+    capture!(graph; after=loop) do
+        x .+= 1
+    end
+
+    exec = instantiate(graph)
+    exec()
+    @test Array(x) == [100f0 / 2^7 + 1]
+    @test Array(count) == [7]
+
+    # the loop is not entered if the condition does not hold
+    copyto!(x, [0.5f0])
+    exec()
+    @test Array(x) == [1.5f0]
+    @test Array(count) == [0]
 end
 end
 

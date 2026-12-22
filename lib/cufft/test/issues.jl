@@ -119,6 +119,13 @@ end
     p * d_c
     mul!(CuArray{Float32}(undef, 14, 4), p, d_c)
     @test Array(d_c) == c
+
+    # with FFTW.DESTROY_INPUT they don't allocate a copy of it
+    p = plan_brfft(d_c, 14; flags=FFTW.DESTROY_INPUT)
+    d_y = CuArray{Float32}(undef, 14, 4)
+    mul!(d_y, p, CuArray(c))
+    @test Array(d_y) ≈ brfft(c, 14)
+    p.workspace_size == 0 && @test (CUDA.@allocated mul!(d_y, p, d_c)) == 0
 end
 
 @testset "plan shared by concurrent streams" begin
