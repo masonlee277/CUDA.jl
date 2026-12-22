@@ -14,8 +14,9 @@
 # after the last launch of the graph.
 
 export CuGraph, CuGraphExec, CuGraphNode, CuGraphCondition, capture, capture!, capture_if!,
-       capture_while!, set_condition!, instantiate, launch, update, update!, upload, @captured
-@public nodes
+       capture_while!, set_condition!, set_argument!, instantiate, launch, update, update!, upload,
+       @captured
+@public copy_operations!, device_node, nodes
 
 
 ## capture state
@@ -817,6 +818,138 @@ function capture_conditional!(f, graph::CuGraph, condition::CuGraphCondition, ty
     end
     f(conditional_body(body, graph))
     return [CuGraphNode(node[], graph)]
+end
+
+
+## copying graphs
+
+"""
+    copy_operations!(graph::CuGraph, source::CuGraph; after=CuGraphNode[])
+
+Add all operations of `source` to `graph`, with the same dependencies between them. Those that
+don't depend on others depend on the nodes in `after`. Unlike a child graph, this can be used
+for operations that are [updated by the device](@ref device_node).
+
+Returns the nodes that operations depending on the added operations should depend on, and a
+dictionary from the nodes of `source` to those of `graph`. Supports kernels, copies and fills.
+"""
+function copy_operations!(graph::CuGraph, source::CuGraph;
+                          after::AbstractVector{CuGraphNode}=CuGraphNode[])
+    outermost(graph).owned ||
+        throw(ArgumentError("Cannot copy to a graph that CUDA.jl doesn't own, as it couldn't keep the memory used by the operations alive"))
+    graph.ctx == source.ctx || throw(ArgumentError("The graphs belong to different contexts"))
+    all(node -> node.graph === graph, after) ||
+        throw(ArgumentError("Dependencies need to be nodes of the same graph"))
+
+    copies = Dict{CuGraphNode,CuGraphNode}()
+    is_last = Dict{CuGraphNode,Bool}()
+    context!(graph.ctx) do
+        remaining = nodes(source)
+        while !isempty(remaining)
+            # the driver doesn't promise to list nodes after the ones they depend on
+            waiting = CuGraphNode[]
+            for node in remaining
+                deps = dependencies(node)
+                if all(dep -> haskey(copies, dep), deps)
+                    new_deps = isempty(deps) ? collect(after) : [copies[dep] for dep in deps]
+                    copies[node] = copy_operation!(graph, node, new_deps)
+                    is_last[node] = true
+                    foreach(dep -> is_last[dep] = false, deps)
+                else
+                    push!(waiting, node)
+                end
+            end
+            remaining = waiting
+        end
+    end
+
+    # keep the memory that the operations use alive
+    memory = lease_memory(source)
+    @lock graph.lock for managed in memory
+        managed in graph.memory ? unlease!(managed) : push!(graph.memory, managed)
+    end
+    return CuGraphNode[copies[node] for (node, last) in is_last if last], copies
+end
+
+function dependencies(node::CuGraphNode)
+    count = Ref{Csize_t}(0)
+    handles = @lock node.graph.lock begin
+        cuGraphNodeGetDependencies_v2(node, C_NULL, C_NULL, count)
+        handles = Vector{CUgraphNode}(undef, count[])
+        # (querying dependencies without their edges fails if an edge isn't an ordinary one)
+        isempty(handles) || cuGraphNodeGetDependencies_v2(node, handles, C_NULL, count)
+        handles
+    end
+    return CuGraphNode[CuGraphNode(handle, node.graph) for handle in handles]
+end
+
+function copy_operation!(graph::CuGraph, node::CuGraphNode, deps::Vector{CuGraphNode})
+    handles = CUgraphNode[dep.handle for dep in deps]
+    type = nodetype(node)
+    copied = Ref{CUgraphNode}()
+    @lock graph.lock if type == CU_GRAPH_NODE_TYPE_KERNEL
+        params = Ref{CUDA_KERNEL_NODE_PARAMS}()
+        cuGraphKernelNodeGetParams_v2(node, params)
+        cuGraphAddKernelNode_v2(copied, graph, handles, length(handles), params)
+    elseif type == CU_GRAPH_NODE_TYPE_MEMCPY
+        params = Ref{CUDA_MEMCPY3D}()
+        cuGraphMemcpyNodeGetParams(node, params)
+        cuGraphAddMemcpyNode(copied, graph, handles, length(handles), params, graph.ctx)
+    elseif type == CU_GRAPH_NODE_TYPE_MEMSET
+        params = Ref{CUDA_MEMSET_NODE_PARAMS}()
+        cuGraphMemsetNodeGetParams(node, params)
+        cuGraphAddMemsetNode(copied, graph, handles, length(handles), params, graph.ctx)
+    elseif type == CU_GRAPH_NODE_TYPE_EMPTY
+        cuGraphAddEmptyNode(copied, graph, handles, length(handles))
+    else
+        throw(ArgumentError("Cannot copy a graph node of type $type"))
+    end
+    return CuGraphNode(copied[], graph)
+end
+
+
+## kernels that are updated by the device
+
+"A kernel in a graph, for use with [`set_argument!`](@ref) in other kernels of that graph."
+struct CuDeviceGraphNode
+    handle::CUgraphDeviceNode
+end
+
+"""
+    device_node(node::CuGraphNode)::CuDeviceGraphNode
+
+Allow other kernels of the graph to update the arguments of the kernel launched by `node`, with
+[`set_argument!`](@ref). This cannot be undone, and restricts the graph: it can only be
+instantiated once, not be used to [`update`](@ref) another one, and has to be uploaded with
+[`upload`](@ref) before it is launched. This functionality requires CUDA 12.4 or higher.
+"""
+function device_node(node::CuGraphNode)
+    driver_version() >= v"12.4" ||
+        error("Updating graph nodes from the device requires CUDA 12.4 or higher")
+    attribute = CU_LAUNCH_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE
+    value = Ref(CUkernelNodeAttrValue(ntuple(_ -> 0x00, sizeof(CUkernelNodeAttrValue))))
+    @lock node.graph.lock GC.@preserve value begin
+        updatable = Base.unsafe_convert(Ptr{CUkernelNodeAttrValue}, value).deviceUpdatableKernelNode
+        updatable.deviceUpdatable = 1
+        cuGraphKernelNodeSetAttribute(node, attribute, value)
+        cuGraphKernelNodeGetAttribute(node, attribute, value)
+        CuDeviceGraphNode(unsafe_load(updatable.devNode))
+    end
+end
+
+"""
+    set_argument!(node::CuDeviceGraphNode, offset, value)
+
+Change the bytes at `offset` in the parameters of a kernel in the same graph to those of `value`.
+The kernel has to depend on the kernel that calls this function. See [`device_node`](@ref).
+Returns whether it succeeded.
+"""
+@device_function @inline function set_argument!(node::CuDeviceGraphNode, offset, value::T) where {T}
+    ref = Ref(value)
+    result = GC.@preserve ref cudaGraphKernelNodeSetParam(node.handle, UInt64(offset),
+                                                          Base.unsafe_convert(Ptr{T}, ref),
+                                                          UInt64(sizeof(T)))
+    return result == cudaSuccess
 end
 
 

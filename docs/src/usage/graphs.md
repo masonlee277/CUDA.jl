@@ -145,7 +145,8 @@ e.g., using `show(stdout, MIME"text/vnd.graphviz"(), graph)`.
 
 Graphs can also decide by themselves which operations to execute, and how often. Kernels in the
 graph set a [`CuGraphCondition`](@ref), which determines whether the operations captured by
-[`capture_if!`](@ref) or [`capture_while!`](@ref) execute.
+[`capture_if!`](@ref) or [`capture_while!`](@ref) execute. They can also change the arguments of
+kernels that execute after them, with [`set_argument!`](@ref).
 
 
 ## Tasks

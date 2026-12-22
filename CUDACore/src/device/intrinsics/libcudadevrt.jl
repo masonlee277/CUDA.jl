@@ -42,6 +42,12 @@ function cudaGraphSetConditional(handle, value)
     ccall("extern cudaGraphSetConditional", llvmcall, Cvoid, (UInt64, UInt32), handle, value)
 end
 
+function cudaGraphKernelNodeSetParam(node, offset, value, size)
+    ccall("extern cudaGraphKernelNodeSetParam", llvmcall, cudaError_t,
+        (CUgraphDeviceNode, UInt64, Ptr{Cvoid}, UInt64),
+        node, offset, value, size)
+end
+
 function cudaGetParameterBufferV2(func, gridDimension, blockDimension, sharedMemSize)
     ccall("extern cudaGetParameterBufferV2", llvmcall, Ptr{Cvoid},
         (Ptr{Cvoid}, dim3, dim3, UInt32),
