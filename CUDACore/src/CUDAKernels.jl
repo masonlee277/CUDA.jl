@@ -330,7 +330,7 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     compiled_tt = exact ? KA.without_bounds_check(tt_dyn) : tt_dyn
     cf = cudaconvert(obj.f)
     akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
-    source = CUDACore.methodinstance(typeof(cf), compiled_tt)
+    source = CUDACore.methodinstance(CUDACore.device_type(typeof(cf)), CUDACore.device_type(compiled_tt))
     bk_kw = (; always_inline=backend.always_inline, fastmath=backend.fastmath, rdc=backend.rdc,
                maxthreads=length(KA.workitems(iterspace)))
     raw_kw = merge(bk_kw, akw, values(kwargs))

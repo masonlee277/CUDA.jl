@@ -190,7 +190,7 @@ and `KERNEL_POLICY_HOOK` pipeline without requiring an active GPU context.
 function compile_call_ptx(call::KernelCall{LLVMBackend}; kwargs...)
     tt = argument_types(call.arguments)
     akw = _aliasing_compile_kwargs(call.f, call.arguments)
-    source = methodinstance(typeof(call.f), tt)
+    source = methodinstance(device_type(typeof(call.f)), device_type(tt))
     raw_kw = merge(akw, values(kwargs))
     policy = KERNEL_POLICY_HOOK[]
     eff_kw = policy === nothing ? raw_kw : policy(source, raw_kw)
@@ -808,19 +808,21 @@ end
 
 @inline @generated function launch_converted(kernel::AbstractKernel{F,TT},
                                               args::A; call_kwargs...) where {F,TT,A<:Tuple}
-    sig = Tuple{F, TT.parameters...}    # Base.signature_type with a function type
+    # Base.signature_type with a function type, as `launch_converted` passes device arrays
+    # without their `HostAliasedArg`
+    sig = device_type(Tuple{F, TT.parameters...})
 
     # determine argument expressions
-    argexprs = [:(kernel.f)]
+    argexprs = Any[device_value_expr(F, :(kernel.f))]
     for i in 1:length(A.parameters)
-        push!(argexprs, :(args[$i]))
+        push!(argexprs, device_value_expr(A.parameters[i], :(args[$i])))
     end
 
     # filter out arguments that shouldn't be passed
     predicate = dt -> isghosttype(dt) || Core.Compiler.isconstType(dt)
     to_pass = map(!predicate, sig.parameters)
     call_t =                  Type[x[1] for x in zip(sig.parameters,  to_pass) if x[2]]
-    call_args = Union{Expr,Symbol}[x[1] for x in zip(argexprs,        to_pass) if x[2]]
+    call_args =                Any[x[1] for x in zip(argexprs,        to_pass) if x[2]]
 
     # add the kernel state, passing an instance with a unique seed
     pushfirst!(call_t, KernelState)
@@ -1024,7 +1026,7 @@ end
 
 @noinline _respecialize_link(ft::Type, compiled_tt::Type, kw::NamedTuple,
                              key::AliasKey, smask::UInt64)::LinkedKernel =
-    cufunction_link(methodinstance(ft, compiled_tt); kw..., alias_key=key,
+    cufunction_link(methodinstance(device_type(ft), device_type(compiled_tt)); kw..., alias_key=key,
                     alias_streaming_mask=smask)
 
 @inline function respecialize(kernel::HostKernel{F,TT}, key::AliasKey,
@@ -1212,7 +1214,8 @@ struct KernelLinker{K}
     tt::Type
     kw::K
 end
-(l::KernelLinker)() = cufunction_link(methodinstance(l.ft, l.tt); l.kw...)
+(l::KernelLinker)() =
+    cufunction_link(methodinstance(device_type(l.ft), device_type(l.tt)); l.kw...)
 
 # the parts of `cufunction` that don't depend on the type of the function, kept separate so
 # that they are compiled once rather than for every kernel
