@@ -20,26 +20,18 @@ mutable struct CuMemoryPool
                           maxSize::Integer=0, usage::Integer=0,
                           location_type::CUmemLocationType=CU_MEM_LOCATION_TYPE_DEVICE,
                           location_id::Integer=deviceid(dev))
-        location = Ref{CUmemLocation}()
-        GC.@preserve location begin
-            # Clang.jl wraps this object in an annoying way
-            location_ptr = Base.unsafe_convert(Ptr{CUDACore.CUmemLocation}, location)
-            location_ptr.type = location_type
-            location_ptr.id = location_id
-
-            props = Ref(CUmemPoolProps(
-                alloc_type,
-                handle_type,
-                location[],
-                C_NULL,
-                maxSize,
-                usage,
-                0,  # gpuDirectRDMACapable
-                ntuple(i->Cuchar(0), Val(53))
-            ))
-            handle_ref = Ref{CUmemoryPool}()
-            cuMemPoolCreate(handle_ref, props)
-        end
+        props = Ref(CUmemPoolProps(
+            alloc_type,
+            handle_type,
+            make_mem_location(location_type, location_id),
+            C_NULL,
+            maxSize,
+            usage,
+            0,  # gpuDirectRDMACapable
+            ntuple(i->Cuchar(0), Val(53))
+        ))
+        handle_ref = Ref{CUmemoryPool}()
+        cuMemPoolCreate(handle_ref, props)
 
         ctx = current_context()
         new(handle_ref[], ctx, true)
@@ -132,14 +124,8 @@ Control the visibility of memory pool `pool` on device `dev` or a list of device
 function access!(pool::CuMemoryPool, devs::Vector{CuDevice}, flags::CUmemAccess_flags)
     map = Vector{CUmemAccessDesc}(undef, length(devs))
     for (i, dev) in enumerate(devs)
-        location = Ref{CUmemLocation}()
-        GC.@preserve location begin
-            location_ptr = Base.unsafe_convert(Ptr{CUmemLocation}, location)
-            location_ptr.type = CU_MEM_LOCATION_TYPE_DEVICE
-            location_ptr.id = dev.handle
-        end
-        access = CUmemAccessDesc(location[], flags)
-        map[i] = access
+        location = make_mem_location(CU_MEM_LOCATION_TYPE_DEVICE, deviceid(dev))
+        map[i] = CUmemAccessDesc(location, flags)
     end
     cuMemPoolSetAccess(pool, map, length(map))
 end

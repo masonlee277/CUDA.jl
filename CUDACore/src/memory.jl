@@ -103,10 +103,11 @@ started outside of it. Outside of `early_gc!`, early collection is enabled unles
 """
 early_gc!(f::Function, enabled::Bool) = ScopedValues.with(f, early_gc_scope => enabled)
 
-function maybe_collect(will_block::Bool=false)
-  early_gc_enabled() || return
-  stats = memory_stats()
-  current_time = time()
+# the part of the memory available to this process that's in use, for the pool where that is
+# highest (device memory, or host memory), along with the stats of that pool. returns `nothing`
+# if that can't be determined.
+function memory_pressure(stats::MemoryStats=memory_stats(), current_time::Float64=time())
+  early_gc_failed[] && return nothing
 
   # periodically re-estimate the amount of memory available to this process.
   if current_time - stats.size_updated > 10
@@ -129,7 +130,7 @@ function maybe_collect(will_block::Bool=false)
                This usually indicates a prior CUDA error left the context in \
                a bad state." exception=(err, catch_backtrace())
         early_gc_failed[] = true
-        return
+        return nothing
       end
       size = free + stats.live
       # NOTE: we use stats.live so that we only count memory allocated here, ensuring
@@ -159,8 +160,17 @@ function maybe_collect(will_block::Bool=false)
   device_pressure = stats.size > 0 ? stats.live / stats.size : 0.0
   host_pressure = _host_stats.size > 0 ?
     _host_stats.live / _host_stats.size : 0.0
-  pressure, dominant = device_pressure >= host_pressure ?
+  return device_pressure >= host_pressure ?
     (device_pressure, stats) : (host_pressure, _host_stats)
+end
+
+function maybe_collect(will_block::Bool=false)
+  early_gc_enabled() || return
+  stats = memory_stats()
+  current_time = time()
+  estimate = memory_pressure(stats, current_time)
+  estimate === nothing && return
+  pressure, dominant = estimate
 
   min_pressure = 0.75
   ## if we're about to block anyway, now may be a good time for a GC pause

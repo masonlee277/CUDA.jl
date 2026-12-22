@@ -15,7 +15,7 @@
 
 export CuGraph, CuGraphExec, CuGraphNode, capture, capture!, instantiate, launch, update,
        update!, upload, @captured
-@public nodes
+@public add_dependency!, nodes
 
 
 ## capture state
@@ -345,6 +345,46 @@ function Base.show(io::IO, node::CuGraphNode)
     print(io, "CuGraphNode(")
     @printf(io, "%p", node.handle)
     print(io, ")")
+end
+
+"""
+    CUDACore.add_dependency!(graph::CuGraph, from => to; port=:completion)
+
+Make the operation `to` wait for the operation `from`, both nodes of `graph`. When `from` is a
+kernel, `port` determines what to wait for:
+
+- `:completion`: the kernel has finished, and its results are visible.
+- `:programmatic`: all blocks have called [`trigger_programmatic_launch_completion`](@ref) or
+  exited. The kernel `to` should call [`grid_dependency_synchronize`](@ref) before using results.
+- `:launch_order`: all blocks have started. This doesn't make any results visible.
+
+The last two require CUDA 12.3, and a device with compute capability 9.0 for `:programmatic`.
+"""
+function add_dependency!(graph::CuGraph, (from, to)::Pair{CuGraphNode,CuGraphNode};
+                         port::Symbol=:completion)
+    from.graph === graph && to.graph === graph ||
+        throw(ArgumentError("Dependencies are between nodes of the same graph"))
+    edge = Ref(edge_data(port))
+    if port !== :completion
+        nodetype(from) == CU_GRAPH_NODE_TYPE_KERNEL ||
+            throw(ArgumentError("Only kernels have a :$port port"))
+        driver_version() >= v"12.3" || error("Dependencies on a :$port port require CUDA 12.3 or higher")
+    end
+    @lock graph.lock cuGraphAddDependencies_v2(graph, Ref(from.handle), Ref(to.handle), edge, 1)
+    return
+end
+
+function edge_data(port::Symbol)
+    from_port, type = if port === :completion
+        0, CU_GRAPH_DEPENDENCY_TYPE_DEFAULT
+    elseif port === :programmatic
+        CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC, CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+    elseif port === :launch_order
+        CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER, CU_GRAPH_DEPENDENCY_TYPE_DEFAULT
+    else
+        throw(ArgumentError("`port` must be :completion, :programmatic or :launch_order, got :$port"))
+    end
+    return CUgraphEdgeData(from_port, 0, UInt32(type), ntuple(_ -> 0x00, 5))
 end
 
 

@@ -49,6 +49,22 @@ function normalize_clustersize(clustersize)
     return (Int(dim.x), Int(dim.y), Int(dim.z))
 end
 
+"""
+    ArgumentBounds(reach, small_integers)
+
+What a kernel is compiled to assume about the magnitude of its arguments:
+
+- every access to a device array is less than `2^reach - 2^24` bytes away from the pointer that
+  the array holds, unless `reach` is 0 (see `GPUCompiler.kernel_argument_reach`);
+- with `small_integers`, every `Int64` is between `-2^30` and `2^30`
+  (see `GPUCompiler.kernel_argument_small_integers`).
+"""
+struct ArgumentBounds
+    reach::UInt8
+    small_integers::Bool
+end
+ArgumentBounds() = ArgumentBounds(0x00, false)
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
@@ -63,6 +79,8 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_streaming_mask::UInt64 = 0
     # whether to emit `ld.global[.nc].L2::256B` on unit-stride read-only loads (`sm_90+`)
     alias_l2_256b::Bool = false
+    # the magnitude of the integers and array offsets in the arguments
+    argument_bounds::ArgumentBounds = ArgumentBounds()
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -74,8 +92,21 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_invariant, h)
     h = hash(params.alias_streaming_mask, h)
     h = hash(params.alias_l2_256b, h)
+    h = hash(params.argument_bounds.reach, h)
+    h = hash(params.argument_bounds.small_integers, h)
 
     return h
+end
+
+# a hash of the list of optimizations to leave out, for `compiler_config`
+const SWITCHES = Ref(zero(UInt))
+
+# Looking at the environment takes 0.2 µs, too long for every launch, so do so once, when CUDA.jl
+# starts. A program that changes the list later has to call this.
+function read_switches!()
+    SWITCHES[] = hash(GPUCompiler.default_disabled())
+    ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
+    return
 end
 
 # Configurable defaults & optional per-kernel compiler policy hook
@@ -99,8 +130,36 @@ policy callback here to select per-kernel compiler options (e.g. `codegen`, `lsr
 """
 const KERNEL_POLICY_HOOK      = Ref{Any}(nothing)
 
+# the keywords to compile a kernel with, from those of the caller
+function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
+    policy = KERNEL_POLICY_HOOK[]
+    return policy === nothing ? kw : policy(source, kw)
+end
+
+"""
+    CUDACore.KERNEL_CACHE
+
+Optional cache of compiled kernels that outlives the session, or `nothing` (the default). It is
+used when a kernel is in neither Julia's code cache nor a package image, and never while
+precompiling. A cache is a named tuple of functions, called with `cufunction_lock` held unless
+noted otherwise:
+
+- `lookup(job) -> Union{Nothing,CUDACompilerResults}`: the results of an earlier compilation of
+  `job`, which then skips code generation. Return the same object for later lookups, as it also
+  holds the kernel handles of this session.
+- `store(job, results)`: keep the results of a compilation. The job may be looked up again.
+- `assemble(f, job, asm, needs_cudadevrt) -> Vector{UInt8}`: the image for the PTX code `asm`,
+  calling `f()` to run `ptxas` and `nvlink`. Called without the lock.
+"""
+const KERNEL_CACHE = Ref{Any}(nothing)
+
+active_kernel_cache() =
+    ccall(:jl_generating_output, Cint, ()) == 1 ? nothing : KERNEL_CACHE[]
+
 const CUDACompilerConfig = CompilerConfig{PTXCompilerTarget, CUDACompilerParams}
 const AnyCUDAJob = CompilerJob{PTXCompilerTarget, <:AbstractCUDACompilerParams}
+# jobs of kernels, and not e.g. of callbacks for libraries, which have fewer parameters
+const CUDAKernelJob = CompilerJob{PTXCompilerTarget, CUDACompilerParams}
 
 # run the compiler in the world at the end of `__init__`, where the code precompiled for it
 # is still valid after packages loaded later invalidate methods it uses. only for our own
@@ -153,7 +212,17 @@ GPUCompiler.method_table(@nospecialize(job::AnyCUDAJob)) = method_table
 # report their exceptions through our `device_throw`, and of the `Rational` comparisons that
 # compute with `Int128` (whose division NVPTX lacks, #2681)
 GPUCompiler.method_tables(@nospecialize(job::AnyCUDAJob)) =
-    (method_table, GPUToolbox.Overlays.throw_overrides, GPUToolbox.Overlays.int128_overrides)
+    (optional_method_tables(job.config.target)..., method_table,
+     GPUToolbox.Overlays.throw_overrides, GPUToolbox.Overlays.int128_overrides)
+
+# overrides that a target can turn off
+function optional_method_tables(target::PTXCompilerTarget)
+    tables = Core.MethodTable[]
+    GPUCompiler.is_enabled(target, "F18") && push!(tables, branchless_math)
+    # (its sums compute rounding errors, which `fastmath` would remove)
+    GPUCompiler.is_enabled(target, "F72") && !target.fastmath && push!(tables, ordinary_powers)
+    return tables
+end
 
 GPUCompiler.kernel_state_type(job::AnyCUDAJob) = KernelState
 
@@ -300,6 +369,8 @@ const compiler_config_lock = ReentrantLock()
 function compiler_config(dev; kwargs...)
     # (as a `NamedTuple`: hashing the `Pairs` boxes each value, on every launch)
     h = hash(dev, hash(values(kwargs)))
+    h = hash(SWITCHES[], h)
+    h = hash(GPUCompiler.enabled_passes[], h)
     Base.@lock compiler_config_lock begin
         get!(_compiler_configs, h) do
             _compiler_config(dev; kwargs...)
@@ -369,6 +440,7 @@ end
                                          alias_invariant::Bool=false,
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
+                                         argument_bounds::ArgumentBounds=ArgumentBounds(),
                                          clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
@@ -379,6 +451,7 @@ end
                                          inline_helpers::Bool=DEFAULT_INLINE_HELPERS[],
                                          target_aware_tm::Bool=DEFAULT_TARGET_AWARE_TM[],
                                          llvmgpu_mid_o3::Bool=DEFAULT_LLVMGPU_MID_O3[],
+                                         passes::String=GPUCompiler.enabled_passes[],
                                          kernel_param_budget=nothing, kwargs...)
     codegen in (:nvptx, :nvvm, :llvmgpu) ||
         throw(ArgumentError("`codegen` must be one of :nvptx, :nvvm, :llvmgpu; got $(repr(codegen))"))
@@ -475,7 +548,7 @@ end
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant,
                                   alias_streaming_mask=UInt64(alias_streaming_mask),
-                                  alias_l2_256b)
+                                  alias_l2_256b, argument_bounds)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
@@ -487,7 +560,7 @@ end
         throw(ArgumentError("`kernel_param_budget` must be an integer between 1 and $limit"))
     end
     CompilerConfig(target, params; kernel, name, always_inline, debug_level,
-                   kernel_param_budget)
+                   kernel_param_budget, passes)
 end
 
 # the number of bytes the parameters of a kernel can take
@@ -564,6 +637,9 @@ const PTXResult = @NamedTuple{asm::String, entry::String,
                               param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan},
                               needs_cudadevrt::Bool}
 
+# functions that `ptxas` provides, so that they don't have to be linked
+const functions_of_ptxas = ("vprintf", "malloc", "free", "__assertfail")
+
 # check that the kernel can be launched, and lower it to PTX
 function emit_ptx(@nospecialize(job::CompilerJob))
     check_argument_layout(job)
@@ -578,7 +654,7 @@ function emit_ptx(@nospecialize(job::CompilerJob))
             # intrinsics unknown to the in-process LLVM are still lowered by the back-end
             !startswith(f.name, "llvm.")
         end
-        intrinsic_fns = ["vprintf", "malloc", "free", "__assertfail",
+        intrinsic_fns = [functions_of_ptxas...,
                          "__nvvm_reflect" #= TODO: should have been optimized away =#]
         needs_cudadevrt = !isempty(setdiff(map(f -> f.name, undefined_fs), intrinsic_fns))
 
@@ -657,26 +733,8 @@ end
               $(join(lines, '\n'))""" _group=:CUDA
 end
 
-# assemble PTX code into a cubin, linking the device runtime if needed. this only runs
-# external tools on private temporary files, so it does not need `cufunction_lock`.
-function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt::Bool)
-    arch = cpu_name(job.config.params.sm)
-
-    ptxas_opts = String[]
-    nvlink_opts = String[]
-    ## debug flags
-    if job.config.debug_level == 1
-        push!(ptxas_opts, "--generate-line-info")
-    elseif job.config.debug_level >= 2
-        push!(ptxas_opts, "--device-debug")
-        push!(nvlink_opts, "--debug")
-    end
-    ## relocatable device code
-    rdc = needs_cudadevrt || job.config.params.rdc
-    if rdc
-        push!(ptxas_opts, "--compile-only")
-    end
-
+# run `ptxas` on PTX code. returns the file with the machine code.
+function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
     # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
     ptx_input = tempname(cleanup=false) * ".ptx"
     ptxas_output = tempname(cleanup=false) * ".cubin"
@@ -689,13 +747,14 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     #    version, which is hard to correlate to PTX JIT improvements;
     # 3. if we want to be able to use newer (minor upgrades) of the CUDA toolkit on an
     #    older driver, we should use the newer compiler to ensure compatibility.
-    append!(ptxas_opts, [
+    ptxas_opts = [
+        options...,
         "--verbose",
-        "--gpu-name", arch,
+        "--gpu-name", cpu_name(job.config.params.sm),
         "--output-file", ptxas_output,
         job.config.params.ptxas_flags...,
         ptx_input
-    ])
+    ]
     proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()::Cmd) $ptxas_opts`)
     if !success(proc)
         reason = proc.termsignal > 0 ? "ptxas received signal $(proc.termsignal)" :
@@ -714,6 +773,85 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
         @debug "PTX compiler log:\n" * log _group=:CUDA
     end
     rm(ptx_input)
+    return ptxas_output
+end
+
+function ptxas_options(@nospecialize(job::CompilerJob), rdc::Bool)
+    options = String[]
+    if job.config.debug_level == 1
+        push!(options, "--generate-line-info")
+    elseif job.config.debug_level >= 2
+        push!(options, "--device-debug")
+    end
+    rdc && push!(options, "--compile-only")
+    return options
+end
+
+# `nvdisasm` takes most of a second to start, so what it says is kept for other sessions: the last
+# `limit` texts. `key` is all that a text depends on.
+function kept_machine_code(disassemble, key; limit=1000,
+                           directory=joinpath(first(DEPOT_PATH), "scratchspaces",
+                                              string(Base.PkgId(@__MODULE__).uuid), "machine_code"))
+    path = joinpath(directory, join(string(hash(key, seed); base=62) for seed in UInt.((0, 1))))
+    try
+        return read(path, String)
+    catch err
+        err isa SystemError || rethrow()
+    end
+    code = disassemble()    # (fails if a process does)
+    try
+        # other processes that read or write the same file only see complete ones
+        temporary = tempname(mkpath(directory); cleanup=false)
+        try
+            write(temporary, code)
+            Base.Filesystem.rename(temporary, path)
+        finally
+            rm(temporary; force=true)
+        end
+        files = readdir(directory; join=true)
+        length(files) > limit && foreach(file -> rm(file; force=true),
+                                         sort!(files; by=mtime)[1:end-limit])
+    catch err
+        err isa Union{SystemError,Base.IOError} || rethrow()
+        @debug "Could not keep machine code" exception=err
+    end
+    return code
+end
+
+# what `ptxas` makes of PTX code, as text, with the lines of the PTX code that instructions belong to
+function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
+    nvdisasm = CUDA_Compiler.nvdisasm()::Cmd
+    if !isfile(first(nvdisasm))
+        @warn "`nvdisasm` is missing, so some kernels are compiled without optimizations that need to see their machine code." maxlog=1
+        return nothing
+    end
+    called = (m[1] for m in eachmatch(r"\.extern\s+\.func\s+(?:\([^)]*\)\s*)?([\w$]+)", asm))
+    rdc = job.config.params.rdc || !issubset(called, functions_of_ptxas)
+    options = ptxas_options(job, rdc)
+    job.config.debug_level == 0 && push!(options, "--generate-line-info")
+    params = job.config.params
+    key = (asm, options, params.ptxas_flags, cpu_name(params.sm), compiler_version())
+    return kept_machine_code(key) do
+        cubin = run_ptxas(job, asm, options)
+        try
+            read(`$nvdisasm --print-code --print-line-info-ptx $cubin`, String)
+        finally
+            rm(cubin)
+        end
+    end
+end
+
+# assemble PTX code into a cubin, linking the device runtime if needed. this only runs
+# external tools on private temporary files, so it does not need `cufunction_lock`.
+function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt::Bool)
+    arch = cpu_name(job.config.params.sm)
+
+    ## relocatable device code
+    rdc = needs_cudadevrt || job.config.params.rdc
+    ptxas_opts = ptxas_options(job, rdc)
+    nvlink_opts = job.config.debug_level >= 2 ? ["--debug"] : String[]
+
+    ptxas_output = run_ptxas(job, asm, ptxas_opts)
 
     # link device libraries, if necessary
     #
@@ -822,6 +960,11 @@ end
         if res !== nothing && res.image !== nothing
             return res
         end
+        cache = active_kernel_cache()
+        if cache !== nothing
+            res = cache.lookup(job)::Union{Nothing,CUDACompilerResults}
+            res === nothing || return res
+        end
         assembled = get(assembling_jobs, job, nothing)
         assembled === nothing && return compile_and_store(job)
         # the other task may fail, in which case we compile the job ourselves
@@ -839,9 +982,12 @@ end
     try
         # when the lock is held reentrantly, this keeps it held and assembles under it
         unlock(cufunction_lock)
+        cache = active_kernel_cache()
         t0 = time_ns()
         image = try
-            assemble(job, ptx.asm, ptx.needs_cudadevrt)
+            run_tools() = assemble(job, ptx.asm, ptx.needs_cudadevrt)
+            cache === nothing ? run_tools() :
+                cache.assemble(run_tools, job, ptx.asm, ptx.needs_cudadevrt)::Vector{UInt8}
         finally
             # (not counting the wait for the lock)
             compile_time += time_ns() - t0
@@ -861,6 +1007,7 @@ end
         res.param_spill = plan === nothing || isempty(plan.spilled) ? nothing : plan
         res.param_spill === nothing || log_param_spill(job, res.param_spill)
         res.image = image
+        cache === nothing || cache.store(job, res)
         return res
     finally
         delete!(assembling_jobs, job)

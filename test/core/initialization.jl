@@ -29,6 +29,20 @@
     @test success(proc)
 end
 
+# Generated functions only see methods that are defined before them, unless the package is
+# precompiled. So this loads the packages from source.
+@testset "launching a kernel without precompiled packages (subprocess)" begin
+    script = """
+        using CUDACore, Test
+        increment(a) = (@inbounds a[1] += 1f0; return)
+        a = CuArray([1f0])
+        @cuda increment(a)
+        @test Array(a) == [2f0]
+    """
+    proc, _, _ = julia_exec(`--compiled-modules=no -e $script`)
+    @test success(proc)
+end
+
 ctx = context()
 dev = device()
 

@@ -1449,6 +1449,39 @@ end
   end
 end
 
+@testset "copies of strided views between host and device" begin
+  host = rand(64, 9, 8, 5)
+  views = ((2:33, :, :, 1:5), (1:40, 2:6, 3:3, 2:4), (:, 1:3:9, :, 2), (3:63, 2, 2:7, 1:2:5),
+           # views that a 3D copy can't express, or with rows too narrow for one
+           (2:63, 2:8, 2:7, 2:4), (1:2:63, :, :, 1), (:, 9:-1:1, 1:2, 1), (5:8, :, :, 1),
+           (2:1, :, :, :))
+  @testset "$M" for M in (CUDA.DeviceMemory, CUDA.UnifiedMemory, CUDA.HostMemory)
+    dev = CuArray{Float64,4,M}(host)
+    for I in views
+      @test Array(view(dev, I...)) == host[I...]
+
+      new = rand(size(view(host, I...))...)
+      d = copy(dev)
+      v = view(d, I...)
+      @test copyto!(v, new) === v
+      expected = copy(host)
+      expected[I...] = new
+      @test Array(d) == expected
+    end
+  end
+
+  # no temporary array on the device
+  dev = CuArray(host)
+  v = view(dev, 2:63, 2:8, 2:7, 1)
+  h = Array(v)
+  @test CUDA.@allocated(copyto!(h, v)) == 0
+  @test CUDA.@allocated(copyto!(v, h)) == 0
+
+  # only the number of elements has to match
+  @test copyto!(zeros(62 * 7, 6), v) == reshape(host[2:63, 2:8, 2:7, 1], 62 * 7, 6)
+  @test_throws BoundsError copyto!(zeros(3), v)
+end
+
 if length(devices()) > 1
 @testset "multigpu" begin
   dev = device()

@@ -33,6 +33,13 @@ using SpecialFunctions
             n = Int64[500, 200, 30, 5000]
             @test Array(x .^ CuArray(Int32.(n))) == Array(x .^ CuArray(n))
         end
+
+        # the sequence for ordinary numbers has the bits of the library
+        library(x, y) = ccall("extern __nv_powf", llvmcall, Cfloat, (Cfloat, Cfloat), x, y)
+        special = Float32[0, -0.0, 1, -1, 2, -2, 0.5, 3, 1f-40, floatmin(Float32), floatmax(Float32), Inf, -Inf, NaN]
+        x = [special; abs.(reinterpret(Float32, rand(UInt32, 1000)))]
+        y = [special; 200 .* rand(Float32, 1000) .- 100]
+        @test isequal(Array(CuArray(x) .^ CuArray(y)'), Array(library.(CuArray(x), CuArray(y)')))
     end
     
     @testset "min/max" begin
@@ -92,6 +99,21 @@ using SpecialFunctions
             @test testf(a->rem.(a, T(2), RoundNearest), T[0, 1, 1.5, 2, -1])
             @test testf(a->mod.(a, T(2)), T[0, 1, 1.5, 2, -1])
         end
+    end
+
+    @testset "fractional part ($T)" for T in (Float32, Float64)
+        xs = T[0, -0.0, 0.25, -0.25, 1, -1, 2.75, -2.75, 1e6 + 0.5, floatmax(T), Inf, -Inf, NaN]
+        @test testf(x -> rem.(x, one(eltype(x))), xs)
+        @test testf(x -> mod.(x, one(eltype(x))), xs)
+    end
+
+    @testset "clamp ($T)" for T in (Float16, Float32, Float64)
+        xs = T[-Inf, -2, -1, -0.0, 0, 0.5, 1, 2, Inf, NaN]
+        @test testf(x -> clamp.(x, -one(eltype(x)), one(eltype(x))), xs)
+        @test testf(x -> clamp.(x, 0, 1), xs)
+        # bounds in the wrong order, and zeros of either sign
+        @test testf(x -> clamp.(x, one(eltype(x)), -one(eltype(x))), xs)
+        @test testf(x -> signbit.(clamp.(x, zero(eltype(x)), one(eltype(x)))), xs)
     end
 
     @testset "rsqrt" begin

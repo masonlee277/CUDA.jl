@@ -297,6 +297,60 @@ end
     @test Array(a) == 2:2:16
 end
 
+@testset "machine code of PTX" begin
+    function code(functions, body; kwargs...)
+        config = CUDACore._compiler_config(nothing; arch=sm"75", kwargs...)
+        job = CUDACore.CompilerJob(CUDACore.methodinstance(typeof(identity), Tuple{Nothing}), config)
+        CUDACore.GPUCompiler.machine_code(job, """
+            .version 8.0
+            .target sm_75
+            .address_size 64
+            $functions
+            .visible .entry kernel(.param .u64 kernel_param_0)
+            {
+                .reg .b64 %rd<2>;
+                .reg .f32 %f<4>;
+                ld.param.u64 %rd1, [kernel_param_0];
+                ld.global.f32 %f1, [%rd1];
+                $body
+                st.global.f32 [%rd1], %f3;
+                ret;
+            }
+            """)
+    end
+    contracted = code("", "mul.f32 %f2, %f1, %f1; add.f32 %f3, %f2, %f1;")
+    @test occursin("FFMA", contracted) && occursin(".text.kernel", contracted)
+    @test !occursin("FFMA", code("", "mul.f32 %f2, %f1, %f1; add.rn.f32 %f3, %f2, %f1;"))
+    # instructions belong to lines, a fused one to that of the sum (`ptxas` only fuses if it optimizes)
+    for (debug_level, opcode) in (0 => "FFMA", 1 => "FFMA", 2 => "FADD")
+        lines = split(code("", "mul.f32 %f2, %f1, %f1;\nadd.f32 %f3, %f2, %f1;"; debug_level), '\n')
+        sum = only(findall(contains(opcode), lines))
+        @test endswith(lines[findprev(contains("//## File"), lines, sum)], ", line 12")
+    end
+    # the text is kept for everything that it depends on, unless something fails
+    mktempdir() do directory
+        kept(text, key; kwargs...) = CUDACore.kept_machine_code(() -> text, key; directory, kwargs...)
+        @test_throws ErrorException CUDACore.kept_machine_code(() -> error(), 1; directory)
+        @test isempty(readdir(directory))
+        @test kept("first", 1) == kept("second", 1) == "first"
+        @test kept("third", (1, 1)) == "third"
+        # only the last ones, and nothing else is left behind
+        for key in 2:5
+            kept("text", key; limit=3)
+        end
+        @test length(readdir(directory)) == 3
+        @test kept("again", 1; limit=3) == "again"
+        # by several tasks at once
+        @test all(==("a"^10^6), asyncmap(_ -> kept("a"^10^6, 6), 1:20))
+    end
+    # a function that is linked later
+    @test occursin("CALL", code(".extern .func (.param .b32 func_retval0) other(.param .b32 other_param_0)", """
+        { .param .b32 p; .param .b32 r;
+        st.param.b32 [p], %f1;
+        call.uni (r), other, (p);
+        ld.param.b32 %f3, [r]; }"""))
+end
+
 @testset "header rewrite (.target/.version bump)" begin
     # When the LLVM back-end can't reach the device cap (e.g., a device newer
     # than what NVPTX_LLVM_Backend_jll supports), `_compiler_config` produces a

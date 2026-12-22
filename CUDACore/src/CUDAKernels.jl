@@ -13,7 +13,7 @@ import Adapt
 
 """
     CUDABackend(; prefer_blocks=false, always_inline=false, fastmath=false, rdc=false,
-                  maxregs=nothing, codegen=nothing, clustersize=nothing)
+                  maxregs=nothing, codegen=nothing, clustersize=nothing, options...)
 
 KernelAbstractions backend for CUDA. `fastmath=true` enables the same floating-point
 optimizations as `@cuda fastmath=true`, including flushing `Float32` subnormals to zero.
@@ -23,7 +23,8 @@ allocated per thread, like `@cuda maxregs=...` (`nothing` leaves it uncapped). `
 selects the PTX code generator (`:nvptx`, `:nvvm`, or `:llvmgpu`; `nothing` uses the
 session default). `clustersize` specifies Hopper/Blackwell (`sm_90+`) thread block cluster
 dimensions (`Int` or 1-to-3 tuple, e.g. `(1, 4, 1)`) forwarded to both kernel compilation
-and `cuLaunchKernelEx` (`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`).
+and `cuLaunchKernelEx` (`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`). All other keywords are
+passed on to the compiler, like those of `@cuda`, e.g. `prec_div=1`.
 """
 struct CUDABackend <: KI.Backend
     prefer_blocks::Bool
@@ -33,11 +34,12 @@ struct CUDABackend <: KI.Backend
     maxregs::Union{Nothing,Int}
     codegen::Union{Nothing,Symbol}
     clustersize::Union{Nothing,Dims{3}}
+    options::NamedTuple
 
     function CUDABackend(prefer_blocks::Bool, always_inline::Bool, fastmath::Bool,
                          rdc::Bool, maxregs::Union{Nothing,Integer},
                          codegen::Union{Nothing,Symbol}=nothing,
-                         clustersize=nothing)
+                         clustersize=nothing, options::NamedTuple=(;))
         if maxregs !== nothing
             (!(maxregs isa Bool) && maxregs > 0) ||
                 throw(ArgumentError("`maxregs` must be `nothing` or a positive integer, got $(repr(maxregs))"))
@@ -48,14 +50,14 @@ struct CUDABackend <: KI.Backend
                 throw(ArgumentError("`codegen` must be `nothing`, `:nvptx`, `:nvvm`, or `:llvmgpu`; got $(repr(codegen))"))
         end
         norm_clustersize = CUDACore.normalize_clustersize(clustersize)
-        return new(prefer_blocks, always_inline, fastmath, rdc, maxregs, codegen, norm_clustersize)
+        return new(prefer_blocks, always_inline, fastmath, rdc, maxregs, codegen, norm_clustersize, options)
     end
 end
 
 CUDABackend(; prefer_blocks=false, always_inline=false,
               fastmath=Base.JLOptions().fast_math == 1, rdc=false,
-              maxregs=nothing, codegen=nothing, clustersize=nothing) =
-    CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs, codegen, clustersize)
+              maxregs=nothing, codegen=nothing, clustersize=nothing, options...) =
+    CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs, codegen, clustersize, values(options))
 CUDABackend(prefer_blocks, always_inline) = CUDABackend(; prefer_blocks, always_inline)
 CUDABackend(prefer_blocks, always_inline, fastmath) =
     CUDABackend(; prefer_blocks, always_inline, fastmath)
@@ -163,53 +165,21 @@ end
                                      name=nothing, kwargs...) where {CF,TT}
     alias_invariant = CUDACore.ARGUMENT_INVARIANT_LOADS[]
     alias_l2_256b = CUDACore.ARGUMENT_L2_256B_LOADS[]
-    maxregs = backend.maxregs
-    codegen = backend.codegen
-    if clustersize === nothing
-        if maxregs === nothing && codegen === nothing
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          alias_invariant, alias_key, alias_streaming_mask,
-                                          alias_l2_256b, kwargs...)
-        elseif maxregs !== nothing && codegen === nothing
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          maxregs, alias_invariant, alias_key,
-                                          alias_streaming_mask, alias_l2_256b, kwargs...)
-        elseif maxregs === nothing && codegen !== nothing
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          codegen, alias_invariant, alias_key,
-                                          alias_streaming_mask, alias_l2_256b, kwargs...)
-        else
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          maxregs, codegen, alias_invariant, alias_key,
-                                          alias_streaming_mask, alias_l2_256b, kwargs...)
-        end
-    else
-        if maxregs === nothing && codegen === nothing
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          clustersize, alias_invariant, alias_key,
-                                          alias_streaming_mask, alias_l2_256b, kwargs...)
-        elseif maxregs !== nothing && codegen === nothing
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          maxregs, clustersize, alias_invariant, alias_key,
-                                          alias_streaming_mask, alias_l2_256b, kwargs...)
-        elseif maxregs === nothing && codegen !== nothing
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          codegen, clustersize, alias_invariant, alias_key,
-                                          alias_streaming_mask, alias_l2_256b, kwargs...)
-        else
-            return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
-                                          backend.fastmath, backend.rdc,
-                                          maxregs, codegen, clustersize, alias_invariant, alias_key,
-                                          alias_streaming_mask, alias_l2_256b, kwargs...)
-        end
+    (; maxregs, codegen, options) = backend
+    if maxregs === nothing && codegen === nothing && clustersize === nothing && isempty(options)
+        return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
+                                      backend.fastmath, backend.rdc,
+                                      alias_invariant, alias_key, alias_streaming_mask,
+                                      alias_l2_256b, kwargs...)
     end
+    # which keywords there are is only known at run time, so this is a dynamic call
+    maxregs === nothing || (options = merge(options, (; maxregs)))
+    codegen === nothing || (options = merge(options, (; codegen)))
+    clustersize === nothing || (options = merge(options, (; clustersize)))
+    return CUDACore.cufunction_as(cf, compiled_tt, tt; name, backend.always_inline,
+                                  backend.fastmath, backend.rdc,
+                                  alias_invariant, alias_key, alias_streaming_mask,
+                                  alias_l2_256b, options..., kwargs...)::CUDACore.HostKernel{CF,tt}
 end
 
 function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=nothing, kwargs...) where {F,TT}
@@ -219,7 +189,8 @@ function KI.kernel_function(backend::CUDABackend, f::F, tt::TT=Tuple{}; name=not
     cf = cudaconvert(f)
     ak = CUDACore.default_alias_key(typeof(cf), tt)
     clustersize = _resolve_clustersize(backend, kwargs)
-    kernel = _cuda_cufunction_as(backend, cf, tt, tt, ak, clustersize; name, kwargs...)
+    kernel = _cuda_cufunction_as(backend, cf, tt, tt, ak, clustersize; name,
+                                 argument_bounds=CUDACore.default_argument_bounds(), kwargs...)
     return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
 end
 
@@ -237,7 +208,8 @@ if isdefined(KA, :kernel_function_as)
         cf = cudaconvert(f)
         ak = CUDACore.default_alias_key(typeof(cf), tt)
         clustersize = _resolve_clustersize(backend, kwargs)
-        kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, ak, clustersize; name, kwargs...)
+        kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, ak, clustersize; name,
+                                     argument_bounds=CUDACore.default_argument_bounds(), kwargs...)
         return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
     end
 end
@@ -280,7 +252,9 @@ if isdefined(KA, :supports_launch_converted)
         akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
         clustersize = _resolve_clustersize(backend, kwargs)
         kernel = _cuda_cufunction_as(backend, cf, compiled_tt, tt, akw.alias_key, clustersize;
-                                     alias_streaming_mask=akw.alias_streaming_mask, name, kwargs...)
+                                     alias_streaming_mask=akw.alias_streaming_mask,
+                                     argument_bounds=akw.argument_bounds, name,
+                                     kwargs...)
         return KI.Kernel(backend, CompiledKernel(kernel, f, clustersize))
     end
 
@@ -330,10 +304,10 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     compiled_tt = exact ? KA.without_bounds_check(tt_dyn) : tt_dyn
     cf = cudaconvert(obj.f)
     akw = CUDACore._aliasing_compile_kwargs(cf, all_args)
-    source = CUDACore.methodinstance(typeof(cf), compiled_tt)
+    source = CUDACore.methodinstance(CUDACore.device_type(typeof(cf)), CUDACore.device_type(compiled_tt))
     bk_kw = (; always_inline=backend.always_inline, fastmath=backend.fastmath, rdc=backend.rdc,
                maxthreads=length(KA.workitems(iterspace)))
-    raw_kw = merge(bk_kw, akw, values(kwargs))
+    raw_kw = merge(bk_kw, backend.options, akw, values(kwargs))
     if backend.maxregs !== nothing && !haskey(values(kwargs), :maxregs)
         raw_kw = merge(raw_kw, (; maxregs=backend.maxregs))
     end
@@ -343,8 +317,7 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     if backend.clustersize !== nothing && !haskey(values(kwargs), :clustersize)
         raw_kw = merge(raw_kw, (; clustersize=backend.clustersize))
     end
-    policy = CUDACore.KERNEL_POLICY_HOOK[]
-    eff_kw = policy === nothing ? raw_kw : policy(source, raw_kw)
+    eff_kw = CUDACore.apply_policy(source, raw_kw)
     config = CUDACore._compiler_config(nothing; eff_kw...)
     job = CUDACore.CompilerJob(source, config)
     return CUDACore.emit_ptx(job), job
@@ -572,6 +545,18 @@ for (op, T, name) in ((:+, Int32, "add"), (:+, UInt32, "add"),
     end
 end
 
+# 64-bit integers are added in three parts, each of whose sums over 32 threads fits in 32 bits
+for T in (Int64, UInt64)
+    @eval @device_override @inline function KI.sub_group_reduce(op::typeof(+), val::$T)
+        if compute_capability() >= sv"8.0"
+            part(shift) = UInt64(KI.sub_group_reduce(+, (val >>> shift) % UInt32 & 0x07ffffff)) << shift
+            return (part(0) + part(27) + part(54)) % $T
+        else
+            return invoke(KI.sub_group_reduce, Tuple{Any, Any}, op, val)
+        end
+    end
+end
+
 @device_override @inline function KI._print(args...)
     CUDACore._cuprint(args...)
 end
@@ -655,7 +640,8 @@ PrecompileTools.@compile_workload try
     precompile(Tuple{typeof(Core.kwcall),
                      @NamedTuple{name::Nothing, always_inline::Bool, fastmath::Bool, rdc::Bool,
                                  alias_invariant::Bool, alias_key::UInt64,
-                                 alias_streaming_mask::UInt64, alias_l2_256b::Bool},
+                                 alias_streaming_mask::UInt64, alias_l2_256b::Bool,
+                                 argument_bounds::CUDACore.ArgumentBounds},
                      typeof(CUDACore.cufunction_link), Core.MethodInstance})
     K = KI.Kernel{CUDABackend, CUDACore.CUDAKernels.CompiledKernel{CUDACore.HostKernel{F, tt}, F}}
     precompile(Tuple{typeof(KI.launch), K, Dims{3}, Dims{3}, Tuple{typeof(ctx), Arr, KA.ConstArg{Arr}}})
