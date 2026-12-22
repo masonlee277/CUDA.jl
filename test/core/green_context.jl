@@ -1,4 +1,4 @@
-using CUDACore: CuGreenContext, split_sm_resources, sm_count, sm_partition_granularity,
+using CUDACore: CUDACore, CuGreenContext, split_sm_resources, sm_count, sm_partition_granularity,
                 green_ctx_fork_join!, AutoTuneGreenContext, retune!, active_split
 
 if CUDA.driver_version() >= v"12.4"
@@ -13,6 +13,26 @@ small = 2 * info.granularity
         resources = split_sm_resources(device(), counts)
         contexts = map(resource -> CuGreenContext(device(), resource), resources)
         @test map(sm_count, contexts) == counts
+        foreach(CUDA.unsafe_destroy!, contexts)
+    end
+end
+
+@testset "leftover SMs" begin
+    # 132 SMs in groups of 8 leave 4 over, 40 SMs in groups of 2 leave none
+    @test CUDACore._spare_sms(132, 8, (88, 40)) == 4
+    @test CUDACore._spare_sms(40, 2, (28, 12)) == 0
+    @test CUDACore._spare_sms(132, 8, (64, 56)) == 0    # leaves out a group of 8
+
+    gran = info.granularity
+    groups = info.sm_count ÷ gran
+    leftover = info.sm_count - groups * gran
+    # the largest partition gets them, wherever it is
+    for counts in ((groups - 2, 2), (2, groups - 2), (1, groups - 3, 2))
+        requested = gran .* counts
+        resources = split_sm_resources(device(), requested; backfill=true)
+        contexts = map(resource -> CuGreenContext(device(), resource), resources)
+        extra = CUDA.driver_version() >= v"13.0" ? leftover : 0
+        @test map(sm_count, contexts) == map(n -> n == maximum(requested) ? n + extra : n, requested)
         foreach(CUDA.unsafe_destroy!, contexts)
     end
 end
