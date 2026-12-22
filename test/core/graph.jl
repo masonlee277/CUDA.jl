@@ -964,6 +964,10 @@ end
         @test GPUArrays.scratch_queue(CUDABackend()) === nothing
         sum!(r, a)
     end
+    # and not shared with another graph, which can run at the same time
+    other = capture(() -> sum!(r, a))
+    @test issubset(filter(in(other.memory), collect(graph.memory)), (a.data[], r.data[]))
+
     exec = instantiate(graph)
     a .= 1
     launch(exec)
