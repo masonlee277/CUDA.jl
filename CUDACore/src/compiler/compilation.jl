@@ -153,7 +153,15 @@ GPUCompiler.method_table(@nospecialize(job::AnyCUDAJob)) = method_table
 # report their exceptions through our `device_throw`, and of the `Rational` comparisons that
 # compute with `Int128` (whose division NVPTX lacks, #2681)
 GPUCompiler.method_tables(@nospecialize(job::AnyCUDAJob)) =
-    (method_table, GPUToolbox.Overlays.throw_overrides, GPUToolbox.Overlays.int128_overrides)
+    (optional_method_tables(job.config.target)..., method_table,
+     GPUToolbox.Overlays.throw_overrides, GPUToolbox.Overlays.int128_overrides)
+
+# overrides that a target can turn off
+function optional_method_tables(target::PTXCompilerTarget)
+    tables = Core.MethodTable[]
+    GPUCompiler.is_enabled(target, "F76") && push!(tables, accurate_math)
+    return tables
+end
 
 GPUCompiler.kernel_state_type(job::AnyCUDAJob) = KernelState
 
