@@ -33,6 +33,13 @@ using SpecialFunctions
             n = Int64[500, 200, 30, 5000]
             @test Array(x .^ CuArray(Int32.(n))) == Array(x .^ CuArray(n))
         end
+
+        # the sequence for ordinary numbers has the bits of the library
+        library(x, y) = ccall("extern __nv_powf", llvmcall, Cfloat, (Cfloat, Cfloat), x, y)
+        special = Float32[0, -0.0, 1, -1, 2, -2, 0.5, 3, 1f-40, floatmin(Float32), floatmax(Float32), Inf, -Inf, NaN]
+        x = [special; abs.(reinterpret(Float32, rand(UInt32, 1000)))]
+        y = [special; 200 .* rand(Float32, 1000) .- 100]
+        @test isequal(Array(CuArray(x) .^ CuArray(y)'), Array(library.(CuArray(x), CuArray(y)')))
     end
     
     @testset "min/max" begin
@@ -107,18 +114,6 @@ using SpecialFunctions
         # bounds in the wrong order, and zeros of either sign
         @test testf(x -> clamp.(x, one(eltype(x)), -one(eltype(x))), xs)
         @test testf(x -> signbit.(clamp.(x, zero(eltype(x)), one(eltype(x)))), xs)
-    end
-
-    @testset "literal powers ($T)" for T in (Float32, Float64)
-        xs = T[1.1, -1.7, 0.3, 123.4, -0.01, 3]
-        exact(x, n) = T(big(x)^n)
-        for (n, f) in ((4, x -> x^4), (5, x -> x^5), (6, x -> x^6), (-3, x -> x^-3), (-4, x -> x^-4))
-            @test Array(map(f, CuArray(xs))) ≈ exact.(xs, n) rtol=eps(T)
-        end
-        special = T[0, -0.0, Inf, -Inf, NaN, floatmax(T), floatmin(T)]
-        for f in (x -> x^4, x -> x^5, x -> x^6, x -> x^-3, x -> x^-4)
-            @test isequal(Array(map(f, CuArray(special))), map(f, special))
-        end
     end
 
     @testset "rsqrt" begin

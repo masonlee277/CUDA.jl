@@ -23,8 +23,8 @@ include("intrinsics/blackwell.jl")
 # > functions. These functions are optimized for particular GPU architectures, and are
 # > intended to be linked with an NVVM IR module during compilation to PTX.
 include("intrinsics/math.jl")
-include("intrinsics/accurate_math.jl")
 include("intrinsics/branchless_math.jl")
+include("intrinsics/ordinary_powers.jl")
 # TODO: native mathematical functions, CUDA C programming guide" > "C language extensions"
 #       https://docs.nvidia.com/cuda/cuda-math-api/group__CUDA__MATH__INTRINSIC__DOUBLE.html
 #       see /path/to/cuda/include/sm_20_intrinsics.h
