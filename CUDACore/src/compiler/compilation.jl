@@ -81,8 +81,6 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_l2_256b::Bool = false
     # the magnitude of the integers and array offsets in the arguments
     argument_bounds::ArgumentBounds = ArgumentBounds()
-    # the arguments to compile the kernel for, as `ConstantArguments`, or nothing
-    constants::Any = nothing
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -96,7 +94,6 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_l2_256b, h)
     h = hash(params.argument_bounds.reach, h)
     h = hash(params.argument_bounds.small_integers, h)
-    h = hash(params.constants, h)
 
     return h
 end
@@ -415,7 +412,6 @@ end
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
                                          argument_bounds::ArgumentBounds=ArgumentBounds(),
-                                         constants=nothing,
                                          clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
@@ -522,7 +518,7 @@ end
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant,
                                   alias_streaming_mask=UInt64(alias_streaming_mask),
-                                  alias_l2_256b, argument_bounds, constants)
+                                  alias_l2_256b, argument_bounds)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
