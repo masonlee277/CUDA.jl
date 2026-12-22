@@ -283,6 +283,10 @@ capture
 capture!
 CuGraph
 CuGraphNode
+CuGraphCondition
+capture_if!
+capture_while!
+set_condition!
 instantiate
 CuGraphExec
 launch(::CuGraphExec)

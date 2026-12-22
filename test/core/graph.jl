@@ -849,6 +849,55 @@ if CUDA.driver_version() >= v"12.3"
     @test length(graph) >= 3
 end
 
+@testset "conditional nodes" begin
+    function halve_until!(unfinished, x, counter, limit)
+        x[1] /= 2
+        counter[1] += 1
+        set_condition!(unfinished, x[1] > limit)
+        return
+    end
+    function choose!(is_odd, counter)
+        set_condition!(is_odd, isodd(counter[1]))
+        return
+    end
+
+    x = CuArray([100f0])
+    counter = CUDA.zeros(Int, 1)
+    odd = CUDA.zeros(Int, 1)
+
+    graph = CuGraph()
+    unfinished = CuGraphCondition(graph; default=true)
+    is_odd = CuGraphCondition(graph)
+    loop = capture_while!(graph, unfinished) do body
+        halved = capture!(body) do
+            @cuda halve_until!(unfinished, x, counter, 1f0)
+            @cuda choose!(is_odd, counter)
+        end
+        capture_if!(body, is_odd; after=halved) do branch
+            capture!(branch) do
+                odd .+= 1
+            end
+        end
+    end
+    capture!(graph; after=loop) do
+        x .*= 10
+    end
+
+    exec = instantiate(graph)
+    exec()
+    @test Array(x) == [100f0 / 2^7 * 10]
+    @test Array(counter) == [7]
+    @test Array(odd) == [4]
+
+    # conditions are reset by every launch
+    exec()
+    @test Array(x) == [100f0 / 2^7 * 10 / 2^3 * 10]
+    @test Array(counter) == [10]
+
+    other = CuGraph()
+    @test_throws ArgumentError capture_if!(identity, other, unfinished)
+end
+
 @testset "update!" begin
     a = CUDA.zeros(Int, 4)
     b = CUDA.zeros(Int, 4)
