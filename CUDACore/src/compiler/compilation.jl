@@ -831,7 +831,28 @@ function ptxas_options(@nospecialize(job::CompilerJob), rdc::Bool)
     return options
 end
 
-# what `ptxas` makes of PTX code, as text
+# `nvdisasm` takes most of a second to start, so what it says is kept for other sessions. `key` is all
+# that the text depends on.
+function kept_machine_code(disassemble, key)
+    directory = joinpath(first(DEPOT_PATH), "scratchspaces",
+                         string(Base.PkgId(@__MODULE__).uuid), "machine_code")
+    path = joinpath(directory, join(string(hash(key, seed); base=62) for seed in UInt.((0, 1))))
+    isfile(path) && return read(path, String)
+    code = disassemble()
+    try
+        mkpath(directory)
+        # (other processes only see complete files)
+        temporary = tempname(directory; cleanup=false)
+        write(temporary, code)
+        mv(temporary, path; force=true)
+    catch err
+        err isa Union{SystemError,Base.IOError} || rethrow()
+        @debug "Could not keep machine code" exception=err
+    end
+    return code
+end
+
+# what `ptxas` makes of PTX code, as text, with the lines of the PTX code that instructions belong to
 function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
     nvdisasm = CUDA_Compiler.nvdisasm()::Cmd
     if !isfile(first(nvdisasm))
@@ -840,11 +861,17 @@ function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
     end
     called = (m[1] for m in eachmatch(r"\.extern\s+\.func\s+(?:\([^)]*\)\s*)?([\w$]+)", asm))
     rdc = job.config.params.rdc || !issubset(called, functions_of_ptxas)
-    cubin, _ = run_ptxas(job, asm, ptxas_options(job, rdc))
-    try
-        return read(`$nvdisasm --print-code $cubin`, String)
-    finally
-        rm(cubin)
+    options = ptxas_options(job, rdc)
+    job.config.debug_level == 0 && push!(options, "--generate-line-info")
+    params = job.config.params
+    key = (asm, options, params.ptxas_flags, cpu_name(params.sm), compiler_version())
+    return kept_machine_code(key) do
+        cubin, _ = run_ptxas(job, asm, options)
+        try
+            read(`$nvdisasm --print-code --print-line-info-ptx $cubin`, String)
+        finally
+            rm(cubin)
+        end
     end
 end
 
