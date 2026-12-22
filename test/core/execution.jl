@@ -2153,6 +2153,10 @@ struct CopyStride
     bytes::Int
 end
 CUDACore.pointer_displacement(x::CopyStride) = x.bytes
+struct ShiftedStride{A}
+    data::A
+    stride::CopyStride
+end
 
 @testset "argument bounds" begin
     using CUDACore: ArgumentBounds, GPUCompiler, argument_bounds, weaken
@@ -2184,6 +2188,12 @@ CUDACore.pointer_displacement(x::CopyStride) = x.bytes
     # kernels can move the pointer of an array to other copies of it
     @test bounds(fake(2^30), CopyStride(2^30 - margin - 4)).reach == 31
     @test bounds(fake(2^30), CopyStride(2^30)).reach == 32
+    # also from inside of other arguments, where it counts once for each of them
+    far = CopyStride(3 * 2^30)
+    @test bounds(fake(2^12), far).reach == 32
+    @test bounds(fake(2^12), (far,)).reach == 32
+    @test bounds(fake(2^12), (1, (; far)), far).reach == 33
+    @test argument_bounds(ShiftedStride(fake(2^12), far), ()).reach == 32
 
     # a kernel can be launched with smaller arrays than it was compiled for, but not larger ones
     @test weaken(ArgumentBounds(33, true), ArgumentBounds(31, true)) === ArgumentBounds(33, true)

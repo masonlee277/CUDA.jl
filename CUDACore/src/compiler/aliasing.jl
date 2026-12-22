@@ -582,8 +582,17 @@ How many bytes a kernel moves the pointers of its arrays by, at most, because of
 argument `x`, in order to access other memory than these arrays cover (see `alias_extent`).
 Extend this for arguments that make a kernel do so, e.g. with the distance to other copies of
 the arrays: kernels are compiled to compute offsets with as few bits as the arrays need.
+
+By default this is the sum over the fields of `x`, so that such an argument also counts inside
+of tuples and other arguments.
 """
-@inline pointer_displacement(x) = 0
+@inline function pointer_displacement(x::T) where {T}
+    if isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        return _combine_fields(pointer_displacement, x)
+    else
+        return 0
+    end
+end
 
 # the largest distance in bytes between the pointer a device array holds and either end of the
 # memory it covers, for all arrays in the converted kernel arguments
