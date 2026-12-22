@@ -62,6 +62,17 @@ function Base.axes(a::HostAliasedArg)
     return ax === nothing ? axes(a.dev) : ax
 end
 Base.size(a::HostAliasedArg) = map(length, axes(a))
+
+# The parent of `dev` covers the same memory. An array type that doesn't define its parent is its
+# own, by default of Julia, which is only right if indices start at 1.
+function Base.parent(a::HostAliasedArg)
+    p = parent(a.dev)
+    p === a.dev || return HostAliasedArg(p, AliasExtent(alias_extent(a)...))
+    all(ax -> first(ax) == 1, axes(a)) ||
+        throw(ArgumentError("$(typeof(a.dev)) doesn't define its parent, and the indices of this array don't start at 1"))
+    return a
+end
+
 function Base.show(io::IO, a::HostAliasedArg)
     start, stop = alias_extent(a)
     print(io, "HostAliasedArg(", typeof(a.dev), ", ", repr(start), ":", repr(stop), ")")
