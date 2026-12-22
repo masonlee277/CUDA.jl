@@ -193,8 +193,7 @@ function compile_call_ptx(call::KernelCall{LLVMBackend}; kwargs...)
     akw = _aliasing_compile_kwargs(call.f, call.arguments)
     source = methodinstance(device_type(typeof(call.f)), device_type(tt))
     raw_kw = merge(akw, values(kwargs))
-    policy = KERNEL_POLICY_HOOK[]
-    eff_kw = policy === nothing ? raw_kw : policy(source, raw_kw)
+    eff_kw = apply_policy(source, raw_kw)
     config = _compiler_config(nothing; eff_kw...)
     job = CompilerJob(source, config)
     return emit_ptx(job), job
@@ -1236,8 +1235,7 @@ end
 # that they are compiled once rather than for every kernel
 function cufunction_link(source::Core.MethodInstance; kwargs...)
     cuda = active_state()
-    policy = KERNEL_POLICY_HOOK[]
-    eff_kwargs = policy === nothing ? values(kwargs) : policy(source, values(kwargs))
+    eff_kwargs = apply_policy(source, values(kwargs))
     config = compiler_config(cuda.device; eff_kwargs...)::CUDACompilerConfig
     # Target selection may retain a PTX-compatible target for reflection, but
     # executing a kernel requires a cubin that loads on this device.

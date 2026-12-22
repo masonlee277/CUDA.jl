@@ -347,8 +347,7 @@ function compile_ka_ptx(obj::KA.Kernel{CUDABackend}, converted_args::Tuple;
     if backend.clustersize !== nothing && !haskey(values(kwargs), :clustersize)
         raw_kw = merge(raw_kw, (; clustersize=backend.clustersize))
     end
-    policy = CUDACore.KERNEL_POLICY_HOOK[]
-    eff_kw = policy === nothing ? raw_kw : policy(source, raw_kw)
+    eff_kw = CUDACore.apply_policy(source, raw_kw)
     config = CUDACore._compiler_config(nothing; eff_kw...)
     job = CUDACore.CompilerJob(source, config)
     return CUDACore.emit_ptx(job), job

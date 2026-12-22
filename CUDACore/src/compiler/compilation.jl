@@ -81,6 +81,8 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_l2_256b::Bool = false
     # the magnitude of the integers and array offsets in the arguments
     argument_bounds::ArgumentBounds = ArgumentBounds()
+    # whether a kernel that spills too much gets more registers than `maxregs`
+    raise_maxregs::Bool = false
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -94,6 +96,7 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_l2_256b, h)
     h = hash(params.argument_bounds.reach, h)
     h = hash(params.argument_bounds.small_integers, h)
+    h = hash(params.raise_maxregs, h)
 
     return h
 end
@@ -106,8 +109,22 @@ const SWITCHES = Ref(zero(UInt))
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
+    RAISE_REGISTER_LIMIT[] = GPUCompiler.is_enabled("F101")
     return
 end
+
+"""
+    CUDACore.RAISE_REGISTER_LIMIT
+
+Whether a kernel gets more registers than the compiler policy chose with `maxregs`, if its spills
+would take too much of the L1 cache: more than half of it, or more than what is left beside 2 KiB
+for each warp that runs at the same time. A limit from the caller always stays as it is.
+
+The 2 KiB rest on one measurement. On a T4, a kernel took 659, 548 and 532 µs with 72, 80 and 96
+registers, where its 28, 24 and 20 warps spill 28, 6 and 5 KiB. The half rests on a count for an
+H100, of the spilled values that leave the cache by their reuse distance. It isn't measured.
+"""
+const RAISE_REGISTER_LIMIT = Ref(true)
 
 # Configurable defaults & optional per-kernel compiler policy hook
 const DEFAULT_FTZ             = Ref{Union{Nothing,Bool}}(nothing)
@@ -129,6 +146,15 @@ policy callback here to select per-kernel compiler options (e.g. `codegen`, `lsr
 `prec_div`, `ftz`, `shared_recip`) without coupling model-specific names into `CUDA.jl`.
 """
 const KERNEL_POLICY_HOOK      = Ref{Any}(nothing)
+
+# the keywords to compile a kernel with, from those of the caller
+function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
+    policy = KERNEL_POLICY_HOOK[]
+    policy === nothing && return kw
+    chosen = policy(source, kw)
+    get(kw, :maxregs, nothing) === nothing && RAISE_REGISTER_LIMIT[] || return chosen
+    return merge((; raise_maxregs=true), chosen)
+end
 
 const CUDACompilerConfig = CompilerConfig{PTXCompilerTarget, CUDACompilerParams}
 const AnyCUDAJob = CompilerJob{PTXCompilerTarget, <:AbstractCUDACompilerParams}
@@ -411,6 +437,7 @@ end
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
                                          argument_bounds::ArgumentBounds=ArgumentBounds(),
+                                         raise_maxregs::Bool=false,
                                          clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
@@ -517,7 +544,7 @@ end
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant,
                                   alias_streaming_mask=UInt64(alias_streaming_mask),
-                                  alias_l2_256b, argument_bounds)
+                                  alias_l2_256b, argument_bounds, raise_maxregs)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
@@ -699,6 +726,49 @@ end
               $(join(lines, '\n'))""" _group=:CUDA
 end
 
+# run `ptxas` on PTX code. returns the file with the machine code, and what `ptxas` reported.
+function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
+    # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
+    ptx_input = tempname(cleanup=false) * ".ptx"
+    ptxas_output = tempname(cleanup=false) * ".cubin"
+    write(ptx_input, asm)
+
+    # we could use the driver's embedded JIT compiler, but that has several disadvantages:
+    # 1. fixes and improvements are slower to arrive, by using `ptxas` we only need to
+    #    upgrade the toolkit to get a newer compiler;
+    # 2. version checking is simpler, we otherwise need to use NVML to query the driver
+    #    version, which is hard to correlate to PTX JIT improvements;
+    # 3. if we want to be able to use newer (minor upgrades) of the CUDA toolkit on an
+    #    older driver, we should use the newer compiler to ensure compatibility.
+    ptxas_opts = [
+        options...,
+        "--verbose",
+        "--gpu-name", cpu_name(job.config.params.sm),
+        "--output-file", ptxas_output,
+        job.config.params.ptxas_flags...,
+        ptx_input
+    ]
+    proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()::Cmd) $ptxas_opts`)
+    if !success(proc)
+        reason = proc.termsignal > 0 ? "ptxas received signal $(proc.termsignal)" :
+                                       "ptxas exited with code $(proc.exitcode)"
+        msg = "Failed to compile PTX code ($reason)"
+        msg *= "\nInvocation arguments: $(join(ptxas_opts, ' '))"
+        if !isempty(log)
+            msg *= "\n" * log
+        end
+        msg *= "\nIf you think this is a bug, please file an issue and attach $(ptx_input)"
+        if parse(Bool, get(ENV, "BUILDKITE", "false"))
+            run(`buildkite-agent artifact upload $(ptx_input)`)
+        end
+        error(msg)
+    elseif !isempty(log)
+        @debug "PTX compiler log:\n" * log _group=:CUDA
+    end
+    rm(ptx_input)
+    return ptxas_output, log
+end
+
 # assemble PTX code into a cubin, linking the device runtime if needed. this only runs
 # external tools on private temporary files, so it does not need `cufunction_lock`.
 function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt::Bool)
@@ -719,43 +789,15 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
         push!(ptxas_opts, "--compile-only")
     end
 
-    # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
-    ptx_input = tempname(cleanup=false) * ".ptx"
-    ptxas_output = tempname(cleanup=false) * ".cubin"
-    write(ptx_input, asm)
-
-    # we could use the driver's embedded JIT compiler, but that has several disadvantages:
-    # 1. fixes and improvements are slower to arrive, by using `ptxas` we only need to
-    #    upgrade the toolkit to get a newer compiler;
-    # 2. version checking is simpler, we otherwise need to use NVML to query the driver
-    #    version, which is hard to correlate to PTX JIT improvements;
-    # 3. if we want to be able to use newer (minor upgrades) of the CUDA toolkit on an
-    #    older driver, we should use the newer compiler to ensure compatibility.
-    append!(ptxas_opts, [
-        "--verbose",
-        "--gpu-name", arch,
-        "--output-file", ptxas_output,
-        job.config.params.ptxas_flags...,
-        ptx_input
-    ])
-    proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()::Cmd) $ptxas_opts`)
-    if !success(proc)
-        reason = proc.termsignal > 0 ? "ptxas received signal $(proc.termsignal)" :
-                                       "ptxas exited with code $(proc.exitcode)"
-        msg = "Failed to compile PTX code ($reason)"
-        msg *= "\nInvocation arguments: $(join(ptxas_opts, ' '))"
-        if !isempty(log)
-            msg *= "\n" * log
-        end
-        msg *= "\nIf you think this is a bug, please file an issue and attach $(ptx_input)"
-        if parse(Bool, get(ENV, "BUILDKITE", "false"))
-            run(`buildkite-agent artifact upload $(ptx_input)`)
-        end
-        error(msg)
-    elseif !isempty(log)
-        @debug "PTX compiler log:\n" * log _group=:CUDA
+    ptxas_output, log = run_ptxas(job, asm, ptxas_opts)
+    limit = job.config.params.raise_maxregs ? job.config.target.maxregs : nothing
+    while limit !== nothing
+        limit = raised_register_limit(job.config.params.sm, limit, asm, log)
+        limit === nothing && break
+        rm(ptxas_output)
+        asm = with_register_limit(asm, limit)
+        ptxas_output, log = run_ptxas(job, asm, ptxas_opts)
     end
-    rm(ptx_input)
 
     # link device libraries, if necessary
     #
