@@ -238,9 +238,35 @@ function _align_sm_counts(total_sms::Int, gran::Int, sm_counts::NTuple{N,Integer
     return NTuple{N,Int}(counts)
 end
 
+# SMs that the partitions leave over because they don't fill another group of `gran` SMs, e.g.
+# 4 of the 132 SMs of an H100. a split that leaves out whole groups does so on purpose.
+function _spare_sms(total_sms::Int, gran::Int, sm_counts::NTuple{N,Int}) where {N}
+    rest = total_sms - sum(sm_counts)
+    return rest < gran ? rest - rest % 2 : 0    # (SMs are assigned in pairs)
+end
+
+# split `input` into structured groups with a single call (CUDA 13.0+), and give `spare` more SMs
+# to the largest one.
+function _split_sm_groups(input::CUdevResource, gran::Int, sm_counts::NTuple{N,Int},
+                          spare::Int) where {N}
+    # SMs are assigned to one group after the other. the group with the spare SMs comes last, so
+    # that it doesn't break up groups of `gran` SMs that the others need.
+    order = spare > 0 ? sortperm([sm_counts...]) : [1:N;]
+    params = map(enumerate(order)) do (position, i)
+        extra = position == N ? spare : 0
+        group_flags = extra > 0 ? CU_DEV_SM_RESOURCE_GROUP_BACKFILL : CU_DEV_SM_RESOURCE_GROUP_DEFAULT
+        CU_DEV_SM_RESOURCE_GROUP_PARAMS(Cuint(sm_counts[i] + extra), Cuint(gran), Cuint(0),
+                                        Cuint(group_flags), Cuint(0),
+                                        ntuple(_ -> Cuint(0), Val(11)))
+    end
+    results = Base.fill(_zero_dev_resource(), N)
+    cuDevSmResourceSplit(results, Cuint(N), Ref(input), Ref(_zero_dev_resource()), Cuint(0), params)
+    return NTuple{N,CUdevResource}(results[invperm(order)])
+end
+
 """
     split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
-                       min_count=nothing, flags=0) -> NTuple{N,CUdevResource}
+                       min_count=nothing, flags=0, backfill=false) -> NTuple{N,CUdevResource}
     split_sm_resources(sm_counts::Tuple; dev=device(), kwargs...)
 
 Partition the SMs of `dev` into `N` strictly disjoint `CUdevResource` groups matching
@@ -251,10 +277,14 @@ granularity (`2` SMs on `sm_75`, `8` SMs on `sm_90`/`sm_100`, queried live from
 Uses `cuDevSmResourceSplitByCount` for symmetric splits and full-device 2-way splits, and
 `cuDevSmResourceSplit` (CUDA 13.0+) or recursive green-context bisection (CUDA 12.4–12.9)
 for general asymmetric multi-way splits.
+
+The SMs of a device don't always fill groups of that granularity: 4 of the 132 SMs of an H100
+are left over. With `backfill=true`, a split that uses all groups gives them to its largest
+partition. This needs CUDA 13.0 and default `flags`, otherwise these SMs stay idle.
 """
 function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
                             min_count::Union{Nothing,Integer}=nothing,
-                            flags::Integer=0) where {N}
+                            flags::Integer=0, backfill::Bool=false) where {N}
     _check_green_ctx_support()
     input_res = sm_resource(dev)
     sm = input_res.sm
@@ -266,6 +296,10 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
     eff_min = min_count === nothing ? gran : max(gran, Int(min_count))
 
     aligned = _align_sm_counts(total_sms, gran, sm_counts; min_count=eff_min)
+    structured = driver_version() >= v"13.0" && flags == 0
+    spare = backfill && structured ? _spare_sms(total_sms, gran, aligned) : 0
+    spare > 0 && return _split_sm_groups(input_res, gran, aligned, spare)
+
     input_ref = Ref(input_res)
     rem_ref = Ref(_zero_dev_resource())
 
@@ -296,15 +330,7 @@ function split_sm_resources(dev::CuDevice, sm_counts::NTuple{N,Integer};
 
     # General asymmetric / partial-device / N>=3 split:
     # CUDA 13.0+ provides structured single-call `cuDevSmResourceSplit`.
-    if driver_version() >= v"13.0" && flags == 0
-        results = Base.fill(_zero_dev_resource(), N)
-        params = [CU_DEV_SM_RESOURCE_GROUP_PARAMS(
-                      Cuint(aligned[i]), Cuint(gran), Cuint(0), Cuint(0), Cuint(0),
-                      ntuple(_ -> Cuint(0), Val(11)))
-                  for i in 1:N]
-        cuDevSmResourceSplit(results, Cuint(N), input_ref, rem_ref, Cuint(0), params)
-        return NTuple{N,CUdevResource}(results)
-    end
+    structured && return _split_sm_groups(input_res, gran, aligned, 0)
 
     # Fallback for CUDA 12.4–12.9 (or non-zero SplitByCount flags):
     # Iteratively bisect off each partition via `cuDevSmResourceSplitByCount`.
@@ -352,7 +378,7 @@ split_sm_resources(sm_counts::Tuple; dev::CuDevice=device(), kwargs...) =
 
 """
     split_green_contexts(dev::CuDevice, sm_counts::NTuple{N,Integer};
-                         min_count=nothing, flags=0,
+                         min_count=nothing, flags=0, backfill=false,
                          ctx_flags=GREEN_CTX_DEFAULT_STREAM) -> NTuple{N,CuGreenContext}
 
 Convenience wrapper combining [`split_sm_resources`](@ref) and [`CuGreenContext`](@ref) to
@@ -360,9 +386,9 @@ produce `N` strictly disjoint green contexts on `dev`.
 """
 function split_green_contexts(dev::CuDevice, sm_counts::NTuple{N,Integer};
                               min_count::Union{Nothing,Integer}=nothing,
-                              flags::Integer=0,
+                              flags::Integer=0, backfill::Bool=false,
                               ctx_flags::Union{Integer,CUgreenCtxCreate_flags}=GREEN_CTX_DEFAULT_STREAM) where {N}
-    resources = split_sm_resources(dev, sm_counts; min_count, flags)
+    resources = split_sm_resources(dev, sm_counts; min_count, flags, backfill)
     gctxs = Vector{CuGreenContext}(undef, N)
     created = 0
     try
