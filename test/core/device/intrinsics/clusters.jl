@@ -65,6 +65,36 @@ end
     end
 end
 
+@testset "cluster codegen" begin
+    ptx(f, tt, arch) = sprint(io -> CUDA.code_ptx(io, f, tt; arch, raw=true))
+
+    function push_to_neighbor(address, value)
+        dst = CUDACore.cluster_shared_pointer(address, Int32(2))
+        CUDACore.cluster_store_async!(dst, (value, value, value, value), dst)
+        return
+    end
+    function replace(tensormap, address)
+        CUDACore.tma_replace_address!(tensormap, address)
+        CUDACore.tma_fence_tensormap_release()
+        CUDACore.tma_fence_tensormap_acquire(tensormap)
+        return
+    end
+    for arch in (sm"90a", sm"100a")
+        asm = ptx(push_to_neighbor, Tuple{UInt32, Float32}, arch)
+        @test occursin("mapa.shared::cluster.u32", asm)
+        @test occursin("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.f32", asm)
+
+        asm = ptx(replace, Tuple{UInt64, UInt64}, arch)
+        @test occursin("tensormap.replace.tile.global_address.global.b1024.b64", asm)
+        @test occursin("fence.proxy.tensormap::generic.release.gpu;", asm)
+        @test occursin("fence.proxy.tensormap::generic.acquire.gpu [", asm)
+    end
+    # reflection does not check whether the target supports the kernel, but compilation does
+    source = CUDACore.methodinstance(typeof(replace), Tuple{UInt64, UInt64})
+    config = CUDACore.compiler_config(device(); arch=sm"90")
+    @test_throws "requires" CUDACore.compile(CUDACore.CompilerJob(source, config))
+end
+
 if capability(device()) >= v"9.0" && VERSION >= v"1.11-"
 
 ###########################################################################################

@@ -28,6 +28,8 @@ export tma_fence_async, tma_commit_group, tma_wait_group_read, tma_prefetch_tens
 export tma_load_3d!, tma_load_3d_multicast!, tma_store_3d!, tma_store_3d_evict_first!
 export TMA3DStencilTile, load_halo_tile!, load_halo_tile_multicast!, store_interior_tile_evict_first!
 export setmaxnreg_inc!, setmaxnreg_dec!, barrier_cta_sync_named
+export tma_replace_address!, tma_fence_tensormap_release, tma_fence_tensormap_acquire
+export cluster_shared_pointer, cluster_store_async!
 
 ## Uniform warp election & L2 streaming policy (sm_90+)
 
@@ -216,6 +218,75 @@ end
                                                             policy::UInt64=create_l2_evict_first_policy())
     tma_store_3d_evict_first!(grid_constant_pointer(tmap), shared_u32_ptr(pointer(smem)),
                               cx, cy, cz, policy)
+end
+
+"""
+    tma_replace_address!(tensormap, address)
+
+Point the tensor map at `tensormap`, a generic address of global memory, to the array at `address`, which
+has the same size and strides. `address` must be a multiple of 16. The thread that does this then calls
+[`tma_fence_tensormap_release`](@ref), and each thread that uses the tensor map afterwards, once it is
+synchronized with that thread, [`tma_fence_tensormap_acquire`](@ref).
+"""
+@device_function @inline function tma_replace_address!(tensormap::UInt64, address::UInt64)
+    require_sm_90a()
+    @asmcall("tensormap.replace.tile.global_address.global.b1024.b64 [\$0], \$1;",
+             "l,l,~{memory}", true, Cvoid, Tuple{UInt64, UInt64}, tensormap, address)
+    return nothing
+end
+
+"""
+    tma_fence_tensormap_release()
+
+Make tensor maps written by this thread visible to the bulk copies of the device; see
+[`tma_replace_address!`](@ref).
+"""
+@device_function @inline function tma_fence_tensormap_release()
+    require_sm_90()
+    @asmcall("fence.proxy.tensormap::generic.release.gpu;", "~{memory}", true, Cvoid, Tuple{})
+    return nothing
+end
+
+"""
+    tma_fence_tensormap_acquire(tensormap)
+
+Let the bulk copies of this thread see changes to the tensor map at the address `tensormap`; see
+[`tma_replace_address!`](@ref).
+"""
+@device_function @inline function tma_fence_tensormap_acquire(tensormap::UInt64)
+    require_sm_90()
+    @asmcall("fence.proxy.tensormap::generic.acquire.gpu [\$0], 128;", "l,~{memory}", true, Cvoid,
+             Tuple{UInt64}, tensormap)
+    return nothing
+end
+
+"""
+    cluster_shared_pointer(ptr, blockidx)
+
+The address in shared memory of block `blockidx` of the cluster (1-based, like
+[`linearBlockIdxInCluster`](@ref)) that corresponds to `ptr` in this block.
+"""
+@device_function @inline function cluster_shared_pointer(ptr::UInt32, blockidx::Int32)::UInt32
+    require_sm_90()
+    return @asmcall("mapa.shared::cluster.u32 \$0, \$1, \$2;", "=r,r,r", false,
+                    UInt32, Tuple{UInt32, Int32}, ptr, blockidx - Int32(1))
+end
+
+"""
+    cluster_store_async!(dst, values::NTuple{4, Float32}, barrier)
+
+Store four values in the shared memory of a block of the cluster, and count their 16 bytes on `barrier` in
+that block when they have arrived. Both addresses are from [`cluster_shared_pointer`](@ref), and `dst` is a
+multiple of 16. The receiving block expects the bytes with [`mbarrier_expect_tx!`](@ref) and waits for them
+with [`mbarrier_wait!`](@ref), so that the cluster does not have to synchronize.
+"""
+@device_function @inline function cluster_store_async!(dst::UInt32, values::NTuple{4, Float32}, barrier::UInt32)
+    require_sm_90()
+    @asmcall("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [\$0], {\$1, \$2, \$3, \$4}, [\$5];",
+             "r,f,f,f,f,r,~{memory}", true, Cvoid,
+             Tuple{UInt32, Float32, Float32, Float32, Float32, UInt32},
+             dst, values..., barrier)
+    return nothing
 end
 
 ## High-Level Device `TMA3DStencilTile` Stencil Pipeline Abstraction
