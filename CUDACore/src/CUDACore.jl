@@ -131,7 +131,6 @@ end
 @public Mem
 
 # compiler implementation
-include("compiler/spills.jl")
 include("compiler/compilation.jl")
 include("compiler/execution.jl")
 include("compiler/aliasing.jl")
