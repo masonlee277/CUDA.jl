@@ -109,18 +109,6 @@ using SpecialFunctions
         @test testf(x -> signbit.(clamp.(x, zero(eltype(x)), one(eltype(x)))), xs)
     end
 
-    @testset "literal powers ($T)" for T in (Float32, Float64)
-        xs = T[1.1, -1.7, 0.3, 123.4, -0.01, 3]
-        exact(x, n) = T(big(x)^n)
-        for (n, f) in ((4, x -> x^4), (5, x -> x^5), (6, x -> x^6), (-3, x -> x^-3), (-4, x -> x^-4))
-            @test Array(map(f, CuArray(xs))) ≈ exact.(xs, n) rtol=eps(T)
-        end
-        special = T[0, -0.0, Inf, -Inf, NaN, floatmax(T), floatmin(T)]
-        for f in (x -> x^4, x -> x^5, x -> x^6, x -> x^-3, x -> x^-4)
-            @test isequal(Array(map(f, CuArray(special))), map(f, special))
-        end
-    end
-
     @testset "rsqrt" begin
         # GPUCompiler.jl#173: a CUDA-only device function fails to validate
         function kernel(a)

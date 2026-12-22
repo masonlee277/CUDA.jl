@@ -249,7 +249,6 @@ GPUCompiler.method_tables(@nospecialize(job::AnyCUDAJob)) =
 # overrides that a target can turn off
 function optional_method_tables(target::PTXCompilerTarget)
     tables = Core.MethodTable[]
-    GPUCompiler.is_enabled(target, "F76") && push!(tables, accurate_math)
     GPUCompiler.is_enabled(target, "F18") && push!(tables, branchless_math)
     return tables
 end
