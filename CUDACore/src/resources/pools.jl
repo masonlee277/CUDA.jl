@@ -296,6 +296,7 @@ end
 const __pool_cleanup = Ref{Task}()
 function pool_cleanup()
   idle_counters = Base.fill(0, ndevices())
+  host_idle_counter = 0
   while true
     try
       sleep(60)
@@ -326,5 +327,13 @@ function pool_cleanup()
         end
       end
     end
+
+    host_pool_created[] || continue
+    if Threads.atomic_xchg!(host_pool_used, false)
+      host_idle_counter = 0
+    else
+      host_idle_counter += 1
+    end
+    host_idle_counter == 5 && trim(host_pool()::CuMemoryPool)
   end
 end

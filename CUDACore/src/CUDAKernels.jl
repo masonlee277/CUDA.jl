@@ -572,6 +572,18 @@ for (op, T, name) in ((:+, Int32, "add"), (:+, UInt32, "add"),
     end
 end
 
+# 64-bit integers are added in three parts, each of whose sums over 32 threads fits in 32 bits
+for T in (Int64, UInt64)
+    @eval @device_override @inline function KI.sub_group_reduce(op::typeof(+), val::$T)
+        if compute_capability() >= sv"8.0"
+            part(shift) = UInt64(KI.sub_group_reduce(+, (val >>> shift) % UInt32 & 0x07ffffff)) << shift
+            return (part(0) + part(27) + part(54)) % $T
+        else
+            return invoke(KI.sub_group_reduce, Tuple{Any, Any}, op, val)
+        end
+    end
+end
+
 @device_override @inline function KI._print(args...)
     CUDACore._cuprint(args...)
 end

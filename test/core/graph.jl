@@ -874,6 +874,97 @@ end
     end
 end
 
+@testset "conditional nodes" begin
+    function halve_until!(unfinished, x, counter, limit)
+        x[1] /= 2
+        counter[1] += 1
+        set_condition!(unfinished, x[1] > limit)
+        return
+    end
+    function choose!(is_odd, counter)
+        set_condition!(is_odd, isodd(counter[1]))
+        return
+    end
+
+    x = CuArray([100f0])
+    counter = CUDA.zeros(Int, 1)
+    odd = CUDA.zeros(Int, 1)
+
+    graph = CuGraph()
+    unfinished = CuGraphCondition(graph; default=true)
+    is_odd = CuGraphCondition(graph)
+    loop = capture_while!(graph, unfinished) do body
+        halved = capture!(body) do
+            @cuda halve_until!(unfinished, x, counter, 1f0)
+            @cuda choose!(is_odd, counter)
+        end
+        capture_if!(body, is_odd; after=halved) do branch
+            capture!(branch) do
+                odd .+= 1
+            end
+        end
+    end
+    capture!(graph; after=loop) do
+        x .*= 10
+    end
+
+    exec = instantiate(graph)
+    exec()
+    @test Array(x) == [100f0 / 2^7 * 10]
+    @test Array(counter) == [7]
+    @test Array(odd) == [4]
+
+    # conditions are reset by every launch
+    exec()
+    @test Array(x) == [100f0 / 2^7 * 10 / 2^3 * 10]
+    @test Array(counter) == [10]
+
+    other = CuGraph()
+    @test_throws ArgumentError capture_if!(identity, other, unfinished)
+end
+
+@testset "updates by the device" begin
+    function scale!(x, factor, runs)
+        x[1] *= factor
+        runs[1] += 1
+        return
+    end
+    # the next run of `scale!` uses the number of earlier ones plus 2, until `x` exceeds `limit`
+    function next_factor!(unfinished, node, offset, x, runs, limit)
+        set_argument!(node, offset, Float32(runs[1] + 2))
+        set_condition!(unfinished, x[1] < limit)
+        return
+    end
+
+    x = CuArray([1f0])
+    runs = CUDA.zeros(Int, 1)
+    scaling = capture(() -> @cuda scale!(x, 2f0, runs))
+    kernel = only(CUDACore.nodes(scaling))
+    params = Ref{CUDACore.CUDA_KERNEL_NODE_PARAMS}()
+    CUDACore.cuGraphKernelNodeGetParams_v2(kernel, params)
+    # the parameters are the state of the kernel, `x`, `factor` and `runs`
+    offset, bytes = Ref{Csize_t}(), Ref{Csize_t}()
+    CUDACore.cuFuncGetParamInfo(params[].func, 2, offset, bytes)
+    @test bytes[] == sizeof(Float32)
+
+    graph = CuGraph()
+    unfinished = CuGraphCondition(graph; default=true)
+    capture_while!(graph, unfinished) do body
+        scaled, copies = CUDACore.copy_operations!(body, scaling)
+        @test length(scaled) == 1
+        node = CUDACore.device_node(copies[kernel])
+        capture!(body; after=scaled) do
+            @cuda next_factor!(unfinished, node, offset[], x, runs, 1000f0)
+        end
+    end
+    exec = instantiate(graph)
+    upload(exec)
+    exec()
+    # 2 * 3 * 4 * 5 * 6 * 7 is the first product that exceeds 1000
+    @test Array(x) == [5040f0]
+    @test Array(runs) == [6]
+end
+
 @testset "update!" begin
     a = CUDA.zeros(Int, 4)
     b = CUDA.zeros(Int, 4)
