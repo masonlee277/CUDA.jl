@@ -36,6 +36,8 @@ function __init__()
 
     Base.@atomic device_pools.pools = Union{Nothing,DevicePool}[]
 
+    read_switches!()
+
     register_reclaimable!(host_cache)
     register_reclaimable!(unified_cache)
     register_reclaimable!(resource_holds)

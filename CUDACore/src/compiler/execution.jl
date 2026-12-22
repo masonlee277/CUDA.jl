@@ -158,7 +158,7 @@ with different compiler options.
     tt = argument_types(call.arguments)
     kernel_compile(call.backend, call.f, tt; kwargs...)
 end
-# Single source of truth for launch-time aliasing, streaming-store alignment mask,
+# Single source of truth for launch-time aliasing, streaming-store alignment mask, argument bounds,
 # and L2::256B load-policy kwargs — called by BOTH `@cuda` (`kernel_compile(::KernelCall)`)
 # AND `CUDAKernels.jl` (`KA.kernel_function_converted`), plus offline `compile_call_ptx`.
 @inline function _aliasing_compile_kwargs(f, arguments::Tuple)
@@ -168,7 +168,8 @@ end
     return (; alias_invariant=ARGUMENT_INVARIANT_LOADS[],
               alias_key=ak,
               alias_streaming_mask=smask,
-              alias_l2_256b=ARGUMENT_L2_256B_LOADS[])
+              alias_l2_256b=ARGUMENT_L2_256B_LOADS[],
+              argument_bounds=argument_bounds(f, arguments))
 end
 
 # specialize on how the arrays in the arguments alias (see `alias_key`) and,
@@ -190,7 +191,7 @@ and `KERNEL_POLICY_HOOK` pipeline without requiring an active GPU context.
 function compile_call_ptx(call::KernelCall{LLVMBackend}; kwargs...)
     tt = argument_types(call.arguments)
     akw = _aliasing_compile_kwargs(call.f, call.arguments)
-    source = methodinstance(typeof(call.f), tt)
+    source = methodinstance(device_type(typeof(call.f)), device_type(tt))
     raw_kw = merge(akw, values(kwargs))
     policy = KERNEL_POLICY_HOOK[]
     eff_kw = policy === nothing ? raw_kw : policy(source, raw_kw)
@@ -345,6 +346,7 @@ end
 const MACRO_KWARGS = (:dynamic, :launch, :backend)
 const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level,
                          :alias_key, :alias_invariant, :alias_streaming_mask, :alias_l2_256b,
+                         :argument_bounds,
                          :minthreads, :maxthreads, :blocks_per_sm, :maxregs, :clustersize,
                          :fastmath, :ftz, :prec_div, :prec_sqrt, :lsr, :shared_recip,
                          :cold_outline, :math_diet, :dual_scalar_slp, :sparse_warp,
@@ -808,19 +810,21 @@ end
 
 @inline @generated function launch_converted(kernel::AbstractKernel{F,TT},
                                               args::A; call_kwargs...) where {F,TT,A<:Tuple}
-    sig = Tuple{F, TT.parameters...}    # Base.signature_type with a function type
+    # Base.signature_type with a function type, as `launch_converted` passes device arrays
+    # without their `HostAliasedArg`
+    sig = device_type(Tuple{F, TT.parameters...})
 
     # determine argument expressions
-    argexprs = [:(kernel.f)]
+    argexprs = Any[device_value_expr(F, :(kernel.f))]
     for i in 1:length(A.parameters)
-        push!(argexprs, :(args[$i]))
+        push!(argexprs, device_value_expr(A.parameters[i], :(args[$i])))
     end
 
     # filter out arguments that shouldn't be passed
     predicate = dt -> isghosttype(dt) || Core.Compiler.isconstType(dt)
     to_pass = map(!predicate, sig.parameters)
     call_t =                  Type[x[1] for x in zip(sig.parameters,  to_pass) if x[2]]
-    call_args = Union{Expr,Symbol}[x[1] for x in zip(argexprs,        to_pass) if x[2]]
+    call_args =                Any[x[1] for x in zip(argexprs,        to_pass) if x[2]]
 
     # add the kernel state, passing an instance with a unique seed
     pushfirst!(call_t, KernelState)
@@ -958,13 +962,15 @@ struct HostKernel{F,TT} <: AbstractKernel{F,TT}
     # and the pre-boxed compiler options to compile it for others with
     alias_key::AliasKey
     alias_streaming_mask::UInt64
+    # what the kernel assumes about the magnitude of its arguments
+    argument_bounds::ArgumentBounds
     kwargs::Any
     # actual compiled signature (differs from TT when KA skips bounds checks via NoDynamicCheck)
     compiled_tt::Type
 end
 HostKernel{F,TT}(f, fun::CuFunction, state::KernelState,
                  param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}=nothing) where {F,TT} =
-    HostKernel{F,TT}(f, fun, state, param_spill, UInt64(0), UInt64(0), NamedTuple(), TT)
+    HostKernel{F,TT}(f, fun, state, param_spill, UInt64(0), UInt64(0), ArgumentBounds(), NamedTuple(), TT)
 
 @doc (@doc AbstractKernel) HostKernel
 
@@ -990,13 +996,18 @@ end
     # a kernel that is specialized on how its arguments alias (or streaming-alignment mask)
     # may only be launched with arguments that match both; explicit `alias_key=0` with
     # `alias_streaming_mask=0` stays unspecialized and is never silently overridden.
-    if kernel.alias_key !== UInt64(0) || kernel.alias_streaming_mask !== UInt64(0)
+    # one that assumes bounds on its arguments can be launched with any that satisfy them.
+    aliasing = kernel.alias_key !== UInt64(0) || kernel.alias_streaming_mask !== UInt64(0)
+    if aliasing || kernel.argument_bounds !== ArgumentBounds()
         matched = matches_signature(arguments, TT)
-        key = matched ? alias_key(kernel.f, arguments) : UInt64(0)
+        key = matched && aliasing ? alias_key(kernel.f, arguments) : UInt64(0)
         smask = (key !== UInt64(0) && ARGUMENT_STREAMING_STORES[]) ?
             streaming_aligned_mask(kernel.f, arguments, key) : UInt64(0)
-        if key !== kernel.alias_key || smask !== kernel.alias_streaming_mask
-            kernel = respecialize(kernel, key, smask, get(kwargs, :threads, 1))
+        bounds = matched ? weaken(kernel.argument_bounds, argument_bounds(kernel.f, arguments)) :
+                           ArgumentBounds()
+        if key !== kernel.alias_key || smask !== kernel.alias_streaming_mask ||
+           bounds !== kernel.argument_bounds
+            kernel = respecialize(kernel, key, smask, bounds, get(kwargs, :threads, 1))
         end
     end
     launch_converted(kernel, arguments; kwargs...)
@@ -1007,10 +1018,12 @@ struct RespecializeKey{K<:AliasKey}
     kwargs::Any
     alias_key::K
     alias_streaming_mask::UInt64
+    argument_bounds::ArgumentBounds
 end
 @inline Base.isequal(a::RespecializeKey{K}, b::RespecializeKey{K}) where {K} =
     a.ctx === b.ctx && a.alias_key === b.alias_key &&
     a.alias_streaming_mask === b.alias_streaming_mask &&
+    a.argument_bounds === b.argument_bounds &&
     (a.kwargs === b.kwargs || isequal(a.kwargs, b.kwargs)::Bool)
 
 struct RespecializeLinker{K<:AliasKey}
@@ -1019,28 +1032,31 @@ struct RespecializeLinker{K<:AliasKey}
     kwargs::Any
     alias_key::K
     alias_streaming_mask::UInt64
+    argument_bounds::ArgumentBounds
 end
-(l::RespecializeLinker)() = _respecialize_link(l.ft, l.compiled_tt, l.kwargs, l.alias_key, l.alias_streaming_mask)
+(l::RespecializeLinker)() =
+    _respecialize_link(l.ft, l.compiled_tt, l.kwargs, l.alias_key, l.alias_streaming_mask,
+                       l.argument_bounds)
 
 @noinline _respecialize_link(ft::Type, compiled_tt::Type, kw::NamedTuple,
-                             key::AliasKey, smask::UInt64)::LinkedKernel =
-    cufunction_link(methodinstance(ft, compiled_tt); kw..., alias_key=key,
-                    alias_streaming_mask=smask)
+                             key::AliasKey, smask::UInt64, bounds::ArgumentBounds)::LinkedKernel =
+    cufunction_link(methodinstance(device_type(ft), device_type(compiled_tt)); kw..., alias_key=key,
+                    alias_streaming_mask=smask, argument_bounds=bounds)
 
 @inline function respecialize(kernel::HostKernel{F,TT}, key::AliasKey,
-                              smask::UInt64, threads::CuDim) where {F,TT}
+                              smask::UInt64, bounds::ArgumentBounds, threads::CuDim) where {F,TT}
     ctt = kernel.compiled_tt
-    linked = respecialize_linked(F, ctt, kernel.fun, kernel.kwargs, key, smask, threads)
+    linked = respecialize_linked(F, ctt, kernel.fun, kernel.kwargs, key, smask, bounds, threads)
     return HostKernel{F,TT}(kernel.f, linked.fun, linked.state, linked.param_spill,
-                            key, smask, linked.kwargs, ctt)
+                            key, smask, bounds, linked.kwargs, ctt)
 end
 
 @noinline function respecialize_linked(::Type{F}, @nospecialize(compiled_tt::Type), fun::CuFunction,
                                        @nospecialize(kwargs), key::K, smask::UInt64,
-                                       threads::CuDim) where {F,K<:AliasKey}
-    linked = GPUCompiler.cached_lookup(RespecializeLinker(F, compiled_tt, kwargs, key, smask),
+                                       bounds::ArgumentBounds, threads::CuDim) where {F,K<:AliasKey}
+    linked = GPUCompiler.cached_lookup(RespecializeLinker(F, compiled_tt, kwargs, key, smask, bounds),
                                        LinkedKernel, F, compiled_tt,
-                                       RespecializeKey(context(), kwargs, key, smask))
+                                       RespecializeKey(context(), kwargs, key, smask, bounds))
     if linked.respecialize_maxthreads != typemax(Int)
         dim = CuDim3(threads)
         nthreads = Int(dim.x) * Int(dim.y) * Int(dim.z)
@@ -1048,7 +1064,7 @@ end
            nthreads <= max_threads_per_block(fun)
             # launch geometry was chosen for the specialized cubin; bound the respecialized
             # cubin so its register usage still fits the requested block dimensions
-            return _respecialize_maxthreads(F, compiled_tt, kwargs, key, smask,
+            return _respecialize_maxthreads(F, compiled_tt, kwargs, key, smask, bounds,
                                             (Int(dim.x), Int(dim.y), Int(dim.z)))
         end
     end
@@ -1057,8 +1073,8 @@ end
 
 @noinline function _respecialize_maxthreads(::Type{F}, @nospecialize(compiled_tt::Type),
                                             kw::NamedTuple, key::AliasKey, smask::UInt64,
-                                            maxthreads::Dims{3})::LinkedKernel where {F}
-    kw2 = merge(kw, (; maxthreads, alias_key=key, alias_streaming_mask=smask))
+                                            bounds::ArgumentBounds, maxthreads::Dims{3})::LinkedKernel where {F}
+    kw2 = merge(kw, (; maxthreads, alias_key=key, alias_streaming_mask=smask, argument_bounds=bounds))
     return GPUCompiler.cached_lookup(KernelLinker(F, compiled_tt, kw2), LinkedKernel, F, compiled_tt,
                                      (context(), kw2))
 end
@@ -1187,8 +1203,9 @@ function cufunction_as(f::F, @nospecialize(compiled_tt::Type), tt::TT; kwargs...
                                        (context(), kw))
     key = get(kw, :alias_key, UInt64(0))
     smask = get(kw, :alias_streaming_mask, UInt64(0))
+    bounds = get(kw, :argument_bounds, ArgumentBounds())
     return HostKernel{F,tt}(f, linked.fun, linked.state, linked.param_spill,
-                            key, smask, linked.kwargs, compiled_tt)
+                            key, smask, bounds, linked.kwargs, compiled_tt)
 end
 
 # a kernel loaded in a context, as `cufunction` caches it. `kwargs` (without `:alias_key`)
@@ -1198,11 +1215,13 @@ struct LinkedKernel
     state::KernelState
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
     kwargs::Any
-    # max threads per block for respecialization checks, or `typemax(Int)` when `maxthreads` was given
+    # max threads per block for respecialization checks, or `typemax(Int)` when `maxthreads` or
+    # `minthreads` was given
     respecialize_maxthreads::Int
 end
 
-respecialize_maxthreads(fun::CuFunction, kw::NamedTuple) = haskey(kw, :maxthreads) ? typemax(Int) : max_threads_per_block(fun)
+respecialize_maxthreads(fun::CuFunction, kw::NamedTuple) =
+    haskey(kw, :maxthreads) || haskey(kw, :minthreads) ? typemax(Int) : max_threads_per_block(fun)
 
 # what `cufunction` calls when the kernel isn't cached: a callable struct rather than a
 # closure, whose type would depend on the kernel's, compiling it (and the inlined
@@ -1212,7 +1231,8 @@ struct KernelLinker{K}
     tt::Type
     kw::K
 end
-(l::KernelLinker)() = cufunction_link(methodinstance(l.ft, l.tt); l.kw...)
+(l::KernelLinker)() =
+    cufunction_link(methodinstance(device_type(l.ft), device_type(l.tt)); l.kw...)
 
 # the parts of `cufunction` that don't depend on the type of the function, kept separate so
 # that they are compiled once rather than for every kernel
@@ -1239,7 +1259,7 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         # session-local, so they live in the results struct's linear cache rather than being
         # persisted; the scan is almost always over a single entry (one `===` comparison).
         ctx = cuda.context
-        respecialize_kw = Base.structdiff(values(kwargs), NamedTuple{(:alias_key, :alias_streaming_mask)})
+        respecialize_kw = Base.structdiff(values(kwargs), NamedTuple{(:alias_key, :alias_streaming_mask, :argument_bounds)})
         for (cached_ctx, fun, state) in res.kernels
             cached_ctx === ctx &&
                 return LinkedKernel(fun, state, res.param_spill, respecialize_kw,
