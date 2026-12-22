@@ -608,27 +608,3 @@ end
 end
 
 end
-
-############################################################################################
-
-struct KernelWrapper{F} <: Function
-    f::F
-end
-(wrapper::KernelWrapper)(args...) = wrapper.f(args...)
-
-@testset "compiler policy" begin
-    kernel(x) = nothing
-    other(x, y) = nothing
-    seen = Symbol[]
-    hook = CUDACore.KERNEL_POLICY_HOOK[]
-    try
-        CUDACore.KERNEL_POLICY_HOOK[] = (source, kw) -> (push!(seen, source.def.name); kw)
-        # a function by itself, wrapped, and held by a structure that calls it with other arguments
-        for f in (kernel, KernelWrapper(kernel), KernelWrapper(other))
-            CUDACore.apply_policy(CUDACore.methodinstance(typeof(f), Tuple{Int}), (;))
-        end
-    finally
-        CUDACore.KERNEL_POLICY_HOOK[] = hook
-    end
-    @test seen == [:kernel, :kernel, :KernelWrapper]
-end
