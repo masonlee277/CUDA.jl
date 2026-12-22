@@ -7,8 +7,9 @@ info = sm_partition_granularity(device())
 small = 2 * info.granularity
 
 @testset "splitting SMs" begin
-    # equal parts, all SMs in two parts, and unequal parts that leave SMs over
-    for counts in ((small, small), (info.sm_count - small, small), (2 * small, small))
+    # equal parts, all groups of SMs in two parts, and unequal parts that leave SMs over
+    all_groups = info.sm_count ÷ info.granularity * info.granularity
+    for counts in ((small, small), (all_groups - small, small), (2 * small, small))
         resources = split_sm_resources(device(), counts)
         contexts = map(resource -> CuGreenContext(device(), resource), resources)
         @test map(sm_count, contexts) == counts
