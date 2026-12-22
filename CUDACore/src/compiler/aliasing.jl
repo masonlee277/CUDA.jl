@@ -48,6 +48,14 @@ read-only, unit-stride (`tid.x`) array loads.
 """
 const ARGUMENT_L2_256B_LOADS = Ref(false)
 
+"""
+    CUDACore.ARGUMENT_BOUNDS
+
+Whether to specialize kernels on the magnitude of the integers and array offsets in their
+arguments (see `ArgumentBounds`), so that most of these are computed in 32 bits.
+"""
+const ARGUMENT_BOUNDS = Ref(true)
+
 # Alignment check for streaming stores: base pointer AND leading row pitch must be 32B-aligned
 # (prevents unaligned H=5 sector-eviction regressions such as Nx+2H = 138/778/1034).
 @inline function alias_streaming_aligned(a::CuDeviceArray{T,N}) where {T,N}
@@ -565,6 +573,121 @@ end
     end
     isempty(terms) && return 0
     return foldl((a, b) -> :($a + $b), terms)
+end
+
+"""
+    pointer_displacement(x) -> Int
+
+How many bytes a kernel moves the pointers of its arrays by, at most, because of its converted
+argument `x`, in order to access other memory than these arrays cover (see `alias_extent`).
+Extend this for arguments that make a kernel do so, e.g. with the distance to other copies of
+the arrays: kernels are compiled to compute offsets with as few bits as the arrays need.
+"""
+@inline pointer_displacement(x) = 0
+
+# the largest distance in bytes between the pointer a device array holds and either end of the
+# memory it covers, for all arrays in the converted kernel arguments
+@inline function _pointer_distance(x::T) where {T}
+    if alias_pointer_offset(T) !== nothing
+        extent = alias_extent(x)
+        extent === nothing && return UNKNOWN_DISTANCE
+        start, stop = extent
+        ref = Ref(x)
+        ptr = GC.@preserve ref unsafe_load(Ptr{UInt}(Base.unsafe_convert(Ptr{T}, ref)) +
+                                           alias_pointer_offset(T))
+        return max(abs((ptr - start) % Int), abs((stop - ptr) % Int))
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        return _combine_fields(_pointer_distance, x)
+    else
+        return 0
+    end
+end
+
+# the largest magnitude of all `Int64`s in the converted kernel arguments
+@inline function _integer_magnitude(x::T) where {T}
+    if x isa Int64
+        return x == typemin(Int64) ? typemax(Int64) : abs(x)
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        return _combine_fields(_integer_magnitude, x)
+    else
+        return 0
+    end
+end
+
+@inline @generated function _combine_fields(f, x::T) where {T}
+    n = fieldcount(T)
+    # only the fields that `_alias_leaves` and `_integer_leaves` look at
+    fields = filter(i -> isconcretetype(fieldtype(T, i)), 1:n)
+    combine = f === typeof(pointer_displacement) ? :+ : :max
+    if n > 1 && length(fields) == n && allequal(fieldtype(T, i) for i in 1:n)
+        return quote
+            largest = f(getfield(x, 1))
+            for i in 2:$n
+                largest = $combine(largest, f(getfield(x, i)))
+            end
+            return largest
+        end
+    end
+    return foldl((a, i) -> :($combine($a, f(getfield(x, $i)))), fields; init=0)
+end
+
+const MIN_ARGUMENT_REACH = 0x1f    # signed 32-bit byte offsets
+const MAX_ARGUMENT_REACH = 0x23    # signed 32-bit multiples of 16 bytes
+const UNKNOWN_DISTANCE = 1 << 60
+
+"""
+    argument_bounds(f, args::Tuple) -> ArgumentBounds
+
+The strongest bounds that hold for a converted callable and its converted arguments.
+"""
+@inline function argument_bounds(f::F, args::Tuple) where {F}
+    ARGUMENT_BOUNDS[] || return ArgumentBounds()
+    distance = max(_pointer_distance(f), _combine_fields(_pointer_distance, args)) +
+               pointer_displacement(f) + _combine_fields(pointer_displacement, args)
+    bits = 64 - leading_zeros(distance + 1 << 24)
+    reach = bits > MAX_ARGUMENT_REACH ? 0x00 : max(bits % UInt8, MIN_ARGUMENT_REACH)
+    magnitude = max(_integer_magnitude(f), _combine_fields(_integer_magnitude, args))
+    return ArgumentBounds(reach, magnitude <= 1 << 30)
+end
+
+# the bounds to compile a kernel for when its arguments aren't known yet
+default_argument_bounds() =
+    ARGUMENT_BOUNDS[] ? ArgumentBounds(MIN_ARGUMENT_REACH, true) : ArgumentBounds()
+
+# the bounds that a kernel needs, instead of the ones it was `compiled` for, to be launched with
+# arguments of which `actual` ones hold. what it wasn't compiled to assume stays that way.
+@inline function weaken(compiled::ArgumentBounds, actual::ArgumentBounds)
+    reach = compiled.reach == 0 || actual.reach == 0 ? 0x00 : max(compiled.reach, actual.reach)
+    return ArgumentBounds(reach, compiled.small_integers & actual.small_integers)
+end
+
+function GPUCompiler.kernel_argument_reach(@nospecialize(job::AnyCUDAJob))
+    reach = job.config.params.argument_bounds.reach
+    reach == 0 && return nothing
+    leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
+    return [(arg, offset, Int(reach)) for (arg, offset, _) in leaves]
+end
+
+function GPUCompiler.kernel_argument_small_integers(@nospecialize(job::AnyCUDAJob))
+    job.config.params.argument_bounds.small_integers || return nothing
+    leaves = Tuple{Int,Int}[]
+    for (arg, T) in enumerate(job.source.specTypes.parameters)
+        _integer_leaves!(leaves, T, arg, 0)
+    end
+    return leaves
+end
+
+# where the `Int64`s are that `_integer_magnitude` looks at
+function _integer_leaves!(leaves, @nospecialize(T), arg::Int, offset::Int)
+    T isa DataType && isconcretetype(T) || return leaves
+    if T === Int64
+        push!(leaves, (arg, offset))
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr)
+        for i in 1:fieldcount(T)
+            _integer_leaves!(leaves, fieldtype(T, i), arg, offset + Int(fieldoffset(T, i)))
+        end
+    end
+    return leaves
 end
 
 # canonical `alias_key` when all `L` leaves are pairwise disjoint

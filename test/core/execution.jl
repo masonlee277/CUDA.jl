@@ -2145,6 +2145,84 @@ end
 
 ############################################################################################
 
+struct ShiftedArray{A}
+    data::A
+    shift::Int
+end
+struct CopyStride
+    bytes::Int
+end
+CUDACore.pointer_displacement(x::CopyStride) = x.bytes
+
+@testset "argument bounds" begin
+    using CUDACore: ArgumentBounds, GPUCompiler, argument_bounds, weaken
+    # (made-up addresses: nothing is loaded)
+    fake(bytes; address=0x100000000) =
+        CuDeviceArray{Float32,1,CUDACore.AS.Global}(
+            reinterpret(Core.LLVMPtr{Float32,CUDACore.AS.Global}, UInt(address)), (bytes ÷ 4,))
+    bounds(args...) = argument_bounds(identity, args)
+    margin = 2^24
+
+    # every offset fits, with a margin for accesses to other elements than the first
+    @test bounds() === ArgumentBounds(31, true)
+    @test bounds(fake(2^20)) === ArgumentBounds(31, true)
+    for bits in 31:35
+        @test bounds(fake(2^bits - margin - 4)).reach == bits
+        @test bounds(fake(2^bits - margin)).reach == (bits == 35 ? 0 : bits + 1)
+    end
+    @test bounds(fake(2^36)).reach == 0
+    @test bounds(fake(16), (1, fake(2^32)), 2f0).reach == 33
+
+    # integers count in 32 bits up to 2^30, and the size of an array is one of them
+    @test bounds(2^30, -2^30).small_integers
+    @test !bounds(2^30 + 1).small_integers
+    @test !bounds(-2^30 - 1).small_integers
+    @test !bounds((1, ShiftedArray(fake(16), typemin(Int)))).small_integers
+    @test bounds(typemax(UInt64), typemax(Int32)).small_integers
+    @test argument_bounds(ShiftedArray(fake(2^32), 2^31), ()) === ArgumentBounds(33, false)
+
+    # kernels can move the pointer of an array to other copies of it
+    @test bounds(fake(2^30), CopyStride(2^30 - margin - 4)).reach == 31
+    @test bounds(fake(2^30), CopyStride(2^30)).reach == 32
+
+    # a kernel can be launched with smaller arrays than it was compiled for, but not larger ones
+    @test weaken(ArgumentBounds(33, true), ArgumentBounds(31, true)) === ArgumentBounds(33, true)
+    @test weaken(ArgumentBounds(31, true), ArgumentBounds(33, false)) === ArgumentBounds(33, false)
+    @test weaken(ArgumentBounds(31, false), ArgumentBounds(0, true)) === ArgumentBounds(0, false)
+    @test weaken(ArgumentBounds(0, true), ArgumentBounds(31, true)) === ArgumentBounds(0, true)
+
+    # what the compiler is told
+    function shift!(y, x)
+        i = threadIdx().x
+        @inbounds y[i] = x.data[i + x.shift]
+        return
+    end
+    A = CuDeviceArray{Float32,1,CUDACore.AS.Global}
+    source = GPUCompiler.methodinstance(typeof(shift!), Tuple{A,ShiftedArray{A}})
+    job(; kwargs...) =
+        GPUCompiler.CompilerJob(source, CUDACore.compiler_config(device(); kernel=true, kwargs...))
+    known = job(; argument_bounds=ArgumentBounds(33, true))
+    pointer, shift = fieldoffset(A, 1), fieldoffset(ShiftedArray{A}, 2)
+    @test GPUCompiler.kernel_argument_reach(known) == [(2, pointer, 33), (3, pointer, 33)]
+    @test (3, shift) in GPUCompiler.kernel_argument_small_integers(known)
+    @test GPUCompiler.kernel_argument_reach(job()) === nothing
+    @test GPUCompiler.kernel_argument_small_integers(job()) === nothing
+
+    # a kernel is respecialized for arguments that exceed its bounds
+    function copy_beyond!(y, x, shift, bound)
+        i = threadIdx().x
+        @inbounds y[i] = i + shift > bound ? x[i] : 0f0
+        return
+    end
+    y, x = CUDA.zeros(Float32, 32), CuArray(Float32.(1:32))
+    kernel = @cuda launch=false copy_beyond!(y, x, 0, 0)
+    @test kernel.argument_bounds === ArgumentBounds(31, true)
+    kernel(y, x, 0, 16; threads=32)
+    @test Array(y) == [zeros(16); 17:32]
+    kernel(y, x, 2^31, 2^31 - 1; threads=32)
+    @test Array(y) == 1:32
+end
+
 @testset "argument aliasing" begin
     function store_then_load(y, x)
         i = threadIdx().x
@@ -2193,7 +2271,7 @@ end
         @test k_int.fun === k_u64.fun
         # respecialize hits the same cache entry as explicit alias_invariant, alias_key order
         k_inv = cufunction(store_then_load, tt_ab; alias_invariant=false, alias_key=UInt64(0))
-        k_respec = CUDACore.respecialize(k, UInt64(0), 32)
+        k_respec = CUDACore.respecialize(k, UInt64(0), UInt64(0), CUDACore.ArgumentBounds(), 32)
         @test k_respec.fun === k_inv.fun
     end
 

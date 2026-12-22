@@ -49,6 +49,22 @@ function normalize_clustersize(clustersize)
     return (Int(dim.x), Int(dim.y), Int(dim.z))
 end
 
+"""
+    ArgumentBounds(reach, small_integers)
+
+What a kernel is compiled to assume about the magnitude of its arguments:
+
+- every access to a device array is less than `2^reach - 2^24` bytes away from the pointer that
+  the array holds, unless `reach` is 0 (see `GPUCompiler.kernel_argument_reach`);
+- with `small_integers`, every `Int64` is between `-2^30` and `2^30`
+  (see `GPUCompiler.kernel_argument_small_integers`).
+"""
+struct ArgumentBounds
+    reach::UInt8
+    small_integers::Bool
+end
+ArgumentBounds() = ArgumentBounds(0x00, false)
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
@@ -63,6 +79,8 @@ Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     alias_streaming_mask::UInt64 = 0
     # whether to emit `ld.global[.nc].L2::256B` on unit-stride read-only loads (`sm_90+`)
     alias_l2_256b::Bool = false
+    # the magnitude of the integers and array offsets in the arguments
+    argument_bounds::ArgumentBounds = ArgumentBounds()
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
@@ -74,6 +92,8 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_invariant, h)
     h = hash(params.alias_streaming_mask, h)
     h = hash(params.alias_l2_256b, h)
+    h = hash(params.argument_bounds.reach, h)
+    h = hash(params.argument_bounds.small_integers, h)
 
     return h
 end
@@ -369,6 +389,7 @@ end
                                          alias_invariant::Bool=false,
                                          alias_streaming_mask::Integer=UInt64(0),
                                          alias_l2_256b::Bool=false,
+                                         argument_bounds::ArgumentBounds=ArgumentBounds(),
                                          clustersize=nothing,
                                          fastmath::Union{Nothing,Bool}=nothing,
                                          ftz::Union{Nothing,Bool}=DEFAULT_FTZ[],
@@ -475,7 +496,7 @@ end
     params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags,
                                   alias_key=normalize_alias_key(alias_key), alias_invariant,
                                   alias_streaming_mask=UInt64(alias_streaming_mask),
-                                  alias_l2_256b)
+                                  alias_l2_256b, argument_bounds)
 
     # arguments that don't fit the parameter space are passed through device memory (which
     # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
