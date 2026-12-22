@@ -138,6 +138,22 @@ end
     @test occursin(".maxnreg 32", ptx_capped)
 end
 
+KA.@kernel function divide!(out, a, b)
+    i = KA.@index(Global)
+    @inbounds out[i] = a[i] / b[i]
+end
+
+@testset "other compiler options" begin
+    @test CUDABackend().options === (;)
+    a, b = CUDA.rand(4), CUDA.rand(4) .+ 1f0
+    out, out_approx = similar(a), similar(a)
+    ptx(backend, out) = sprint(io -> CUDA.@device_code_ptx io=io divide!(backend)(out, a, b; ndrange=4))
+    @test occursin("div.rn.f32", ptx(CUDABackend(), out))
+    @test !occursin("div.rn.f32", ptx(CUDABackend(; prec_div=0), out_approx))
+    @test Array(out_approx) ≈ Array(out)
+    @test_throws "unsupported keyword argument" divide!(CUDABackend(; precdiv=0))(out, a, b; ndrange=4)
+end
+
 KA.@kernel function store_global_linear!(A)
     I = KA.@index(Global, Linear)
     @inbounds A[I] = I
