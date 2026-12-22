@@ -21,6 +21,53 @@ export CuGraph, CuGraphExec, CuGraphNode, CuGraphCondition, capture, capture!, c
 
 ## capture state
 
+"""
+    CUDACore.CapturedLaunch
+
+The launch of a kernel that a graph recorded: the `kernel`, its `arguments` as converted for the
+device, and the `options` it was launched with, such as `threads` and `blocks`. What it stores in
+the memory ranges `known_values` is there already (see [`storing_known_values`](@ref)).
+"""
+struct CapturedLaunch
+    kernel::HostKernel
+    arguments::Tuple
+    options::NamedTuple
+    known_values::Vector{NTuple{2,UInt}}
+end
+
+"""
+    CUDACore.RECORD_LAUNCHES
+
+Whether graphs keep the launches that they capture (see [`captured_launch`](@ref)). Packages that
+replace launches turn this on. It doesn't keep the memory alive that the arguments refer to.
+"""
+const RECORD_LAUNCHES = Ref(false)
+
+# where launches store values that are there already, in the current scope
+const known_value_ranges =
+    ScopedValues.ScopedValue{Vector{NTuple{2,UInt}}}(NTuple{2,UInt}[])
+
+"""
+    CUDACore.storing_known_values(f, arrays)
+
+Run `f()`, and note for the launches it captures that every value they store in `arrays` equals,
+bit by bit, what the array holds there already. Packages that rewrite graphs can then move
+operations that read these values to the other side of such a launch, or remove an earlier one that
+stored them. Nothing checks this promise.
+
+Outside of a capture, or if launches aren't recorded (see [`RECORD_LAUNCHES`](@ref)), this only
+runs `f()`.
+"""
+function storing_known_values(f, arrays)
+    RECORD_LAUNCHES[] && is_capturing(stream()) || return f()
+    ranges = map(collect(Any, arrays)) do array
+        range = alias_extent(cudaconvert(array))
+        range === nothing && throw(ArgumentError("cannot tell which memory a $(typeof(array)) uses"))
+        range
+    end
+    return ScopedValues.with(f, known_value_ranges => NTuple{2,UInt}[known_value_ranges[]; ranges])
+end
+
 # bookkeeping for a capture in progress, identified by its capture ID. this is needed to
 # find the capture that a stream is part of, which may be a different stream than the one the
 # capture was started on (when capturing operations on multiple streams).
@@ -31,13 +78,15 @@ mutable struct CaptureState
     const memory::Base.IdSet{Managed}
     # what is known about the memory that captured kernels access
     const accesses::Dict{CUgraphNode,MemoryAccesses}
+    # captured kernels and their arguments, if a package needs them (see `RECORD_LAUNCHES`)
+    const launches::Dict{CUgraphNode,CapturedLaunch}
     # the ID of the capture, once it has been registered
     id::Union{Nothing,UInt64}
     const lock::Threads.SpinLock
 end
 CaptureState(stream::CuStream) =
-    CaptureState(stream, Base.IdSet{Managed}(), Dict{CUgraphNode,MemoryAccesses}(), nothing,
-                 Threads.SpinLock())
+    CaptureState(stream, Base.IdSet{Managed}(), Dict{CUgraphNode,MemoryAccesses}(),
+                 Dict{CUgraphNode,CapturedLaunch}(), nothing, Threads.SpinLock())
 
 function register!(capture::CaptureState)
     id = something(capture_id(capture.stream))
@@ -98,18 +147,23 @@ function record!(capture::CaptureState, managed::Managed)
     return
 end
 
-# record the memory that the kernel which was just launched accesses, if that is known
-@noinline function record_accesses!(kernel, @nospecialize(arguments::Tuple), copies;
-                                    blocks::CuDim=1, stream::CuStream=stream(), kwargs...)
+# record the kernel that was just launched, and the memory it accesses if that is known
+@noinline function record_launch!(kernel, @nospecialize(arguments::Tuple), copies;
+                                  blocks::CuDim=1, stream::CuStream=stream(), kwargs...)
     is_capturing(stream) || return
     capture = current_capture(stream)
     capture === nothing && return
     accesses = memory_accesses(kernel, arguments, copies, blocks, stream)
-    accesses === nothing && return
+    accesses === nothing && !RECORD_LAUNCHES[] && return
     # the next operation on the stream would depend on the kernel, and nothing else
     frontier = capture_frontier(stream)
     length(frontier) == 1 || return
-    @lock capture.lock capture.accesses[only(frontier)] = accesses
+    node = only(frontier)
+    accesses === nothing || @lock capture.lock capture.accesses[node] = accesses
+    if RECORD_LAUNCHES[]
+        launch = CapturedLaunch(kernel, arguments, (; blocks, kwargs...), known_value_ranges[])
+        @lock capture.lock capture.launches[node] = launch
+    end
     return
 end
 
@@ -212,6 +266,9 @@ mutable struct CuGraph
     # the memory that kernels in the graph access. those that aren't listed may use any memory
     const accesses::Dict{CUgraphNode,MemoryAccesses}
 
+    # the kernels in the graph and their arguments, if they were recorded
+    const launches::Dict{CUgraphNode,CapturedLaunch}
+
     # the driver requires graphs to be used by one thread at a time
     const lock::ReentrantLock
 
@@ -224,14 +281,15 @@ mutable struct CuGraph
     global function Base.unsafe_wrap(::Type{CuGraph}, handle::CUgraph; ctx::CuContext,
                                      own::Bool=false)
         obj = new(handle, ctx, Base.IdSet{Managed}(), Dict{CUgraphNode,MemoryAccesses}(),
-                  ReentrantLock(), own, nothing)
+                  Dict{CUgraphNode,CapturedLaunch}(), ReentrantLock(), own, nothing)
         own && resource_finalizer(obj)
         return obj
     end
 
     # bodies are destroyed with their parent, which keeps the memory they use alive
     global conditional_body(handle::CUgraph, parent::CuGraph) =
-        new(handle, parent.ctx, parent.memory, parent.accesses, parent.lock, false, parent)
+        new(handle, parent.ctx, parent.memory, parent.accesses, parent.launches, parent.lock,
+            false, parent)
 end
 
 """
@@ -393,6 +451,15 @@ function memory_accesses(node::CuGraphNode)
     end
     return nothing
 end
+
+"""
+    CUDACore.captured_launch(node::CuGraphNode)
+
+The [`CapturedLaunch`](@ref) of a kernel in a graph, or `nothing` if it wasn't recorded (see
+[`RECORD_LAUNCHES`](@ref)), or can be changed by the device.
+"""
+captured_launch(node::CuGraphNode) =
+    @lock node.graph.lock get(node.graph.launches, node.handle, nothing)
 
 function memory_accesses(params::CUDA_MEMCPY3D)
     size = (params.WidthInBytes, params.Height, params.Depth)
@@ -711,6 +778,7 @@ function adopt!(graph::CuGraph, capture::CaptureState)
             end
         end
         merge!(graph.accesses, capture.accesses)
+        merge!(graph.launches, capture.launches)
     end
     return
 end
@@ -993,12 +1061,17 @@ function copy_operations!(graph::CuGraph, source::CuGraph;
         end
     end
 
-    # keep the memory that the operations use alive
+    share_memory!(graph, source)
+    return CuGraphNode[copies[node] for (node, last) in is_last if last], copies
+end
+
+# keep the memory alive that operations copied from another graph use
+function share_memory!(graph::CuGraph, source::CuGraph)
     memory = lease_memory(source)
     @lock graph.lock for managed in memory
         managed in graph.memory ? unlease!(managed) : push!(graph.memory, managed)
     end
-    return CuGraphNode[copies[node] for (node, last) in is_last if last], copies
+    return
 end
 
 function dependencies(node::CuGraphNode)
@@ -1023,6 +1096,8 @@ function copy_operation!(graph::CuGraph, node::CuGraphNode, deps::Vector{CuGraph
         cuGraphKernelNodeGetParams_v2(node, params)
         cuGraphAddKernelNode_v2(copied, graph, handles, length(handles), params)
         accesses === nothing || (graph.accesses[copied[]] = accesses)
+        launch = captured_launch(node)
+        launch === nothing || (graph.launches[copied[]] = launch)
     elseif type == CU_GRAPH_NODE_TYPE_MEMCPY
         params = Ref{CUDA_MEMCPY3D}()
         cuGraphMemcpyNodeGetParams(node, params)
@@ -1067,6 +1142,7 @@ function device_node(node::CuGraphNode)
         cuGraphKernelNodeGetAttribute(node, attribute, value)
         # its arguments can now be changed to use any memory
         delete!(node.graph.accesses, node.handle)
+        delete!(node.graph.launches, node.handle)
         CuDeviceGraphNode(unsafe_load(updatable.devNode))
     end
 end
@@ -1093,15 +1169,20 @@ end
     CUDACore.GRAPH_REWRITE_HOOK
 
 Optional callback `(f, graph::CuGraph)` that is called when `graph` is instantiated, or used to
-update an executable graph. It can change the dependencies of the graph, as long as every order
-they allow gives the same results. It then calls `f(true)`, restores the dependencies, and returns
-the result of that call. To keep the dependencies as they are, it calls `f(false)` instead.
+update an executable graph. It returns the result of calling `f` once, in one of these ways:
 
-Use [`memory_accesses`](@ref) to determine which memory the nodes of the graph use.
+- `f(false)` keeps the graph as it is.
+- `f(true)`, after changing the dependencies of the graph, as long as every order they allow gives
+  the same results. The callback restores the dependencies afterwards.
+- `f(true, replacement)` uses another graph that gives the same results. It needs to keep the
+  memory alive that its operations use, for as long as it exists itself.
+
+Use [`memory_accesses`](@ref) to determine which memory the nodes of the graph use, and
+[`captured_launch`](@ref) for the kernels they launch.
 """
 const GRAPH_REWRITE_HOOK = Ref{Any}(nothing)
 
-function with_rewritten_dependencies(f, graph::CuGraph, optimize_dag::Bool)
+function with_rewritten_graph(f, graph::CuGraph, optimize_dag::Bool)
     hook = GRAPH_REWRITE_HOOK[]
     return hook === nothing || !optimize_dag ? f(false) : hook(f, graph)
 end
@@ -1124,8 +1205,9 @@ mutable struct CuGraphExec
     # individually (see `update!`)
     const graph::WeakRef
 
-    # the graph of which the dependencies were rewritten for this executable graph, if any.
-    # they are only correct as long as its operations use the same memory (see `update!`)
+    # the graph of which the dependencies were rewritten for this executable graph, or that
+    # replaced it, if any. nodes of the former can only be updated to use the same memory, and
+    # nodes of the latter not at all (see `update!`)
     rewritten::Union{Nothing,WeakRef}
 
     # memory used by the graph, and by nodes that have been updated individually (see
@@ -1173,11 +1255,11 @@ a package has been loaded that optimizes them (see [`CUDACore.GRAPH_REWRITE_HOOK
 See also: [`launch`](@ref), [`update`](@ref).
 """
 function instantiate(graph::CuGraph, flags=0; optimize_dag::Bool=true)
-    @lock graph.lock with_rewritten_dependencies(graph, optimize_dag) do rewritten
-        instantiate_locked(graph, flags, rewritten)
-    end
+    instantiate_rewritten(rewritten::Bool, replacement::CuGraph=graph) =
+        instantiate_locked(replacement, graph, flags, rewritten)
+    @lock graph.lock with_rewritten_graph(instantiate_rewritten, graph, optimize_dag)
 end
-function instantiate_locked(graph::CuGraph, flags, rewritten::Bool)
+function instantiate_locked(graph::CuGraph, source::CuGraph, flags, rewritten::Bool)
     allocations = unfreed_allocations(graph)
     handle_ref = Ref{CUgraphExec}()
     context!(graph.ctx) do
@@ -1206,7 +1288,7 @@ function instantiate_locked(graph::CuGraph, flags, rewritten::Bool)
     end
 
     memory = lease_memory(graph)
-    exec = CuGraphExec(handle_ref[], graph.ctx, ReentrantLock(), WeakRef(graph),
+    exec = CuGraphExec(handle_ref[], graph.ctx, ReentrantLock(), WeakRef(source),
                        rewritten ? WeakRef(graph) : nothing, memory,
                        Dict{CUgraphNode,Vector{Managed}}(), locking_order(memory),
                        allocations, nothing, 0)
@@ -1335,12 +1417,18 @@ function update(exec::CuGraphExec, graph::CuGraph; throw_error::Bool=true,
             # prepare the new state of the executable graph, which uses the memory of the
             # new graph, before updating it
             memory = lease_memory(graph)
-            allocations, launch_memory, node_memory, (result, rewritten) = try
-                (unfreed_allocations(graph), locking_order(memory),
-                 Dict{CUgraphNode,Vector{Managed}}(),
-                 with_rewritten_dependencies(graph, optimize_dag) do rewritten
-                     context!(() -> exec_update(exec, graph), exec.ctx), rewritten
-                 end)
+            function update_rewritten(rewritten::Bool, replacement::CuGraph=graph)
+                if replacement !== graph
+                    # it can use memory of its own, for the arguments of its kernels
+                    append!(memory, lease_memory(replacement))
+                end
+                result = context!(() -> exec_update(exec, replacement), exec.ctx)
+                return result, rewritten ? WeakRef(replacement) : nothing
+            end
+            allocations, node_memory, (result, rewritten), launch_memory = try
+                (unfreed_allocations(graph), Dict{CUgraphNode,Vector{Managed}}(),
+                 with_rewritten_graph(update_rewritten, graph, optimize_dag),
+                 locking_order(memory))
             catch
                 foreach(unlease!, memory)
                 rethrow()
@@ -1357,7 +1445,7 @@ function update(exec::CuGraphExec, graph::CuGraph; throw_error::Bool=true,
             exec.node_memory = node_memory
             exec.launch_memory = launch_memory
             exec.allocations = allocations
-            exec.rewritten = rewritten ? WeakRef(graph) : nothing
+            exec.rewritten = rewritten
             exec.stream = nothing
             old
         end

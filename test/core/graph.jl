@@ -1096,6 +1096,71 @@ end
 end
 end
 
+@testset "recorded launches" begin
+    a = CUDA.zeros(Int, 4)
+    b = CUDA.zeros(Int, 4)
+    add_kernel(a, n) = (@inbounds a[threadIdx().x] += n; nothing)
+    operations() = (@cuda threads=4 add_kernel(a, 2); copyto!(b, a))
+    @test all(isnothing, CUDACore.captured_launch.(CUDACore.nodes(capture(operations))))
+
+    CUDACore.RECORD_LAUNCHES[] = true
+    try
+        graph = capture(operations)
+        launch, other = CUDACore.captured_launch.(CUDACore.nodes(graph))
+        @test other === nothing
+        @test launch.kernel.f === add_kernel && launch.arguments === (cudaconvert(a), 2)
+        @test launch.options.threads == 4 && isempty(launch.known_values)
+
+        # copies of the operation were launched in the same way
+        copied = CuGraph()
+        CUDACore.copy_operations!(copied, graph)
+        @test CUDACore.captured_launch(first(CUDACore.nodes(copied))) === launch
+
+        graph = capture() do
+            CUDACore.storing_known_values((a,)) do
+                @cuda threads=4 add_kernel(b, 0)
+                CUDACore.storing_known_values(() -> (@cuda threads=4 add_kernel(b, 0)), (view(b, 1:2),))
+            end
+            @cuda threads=4 add_kernel(b, 0)
+        end
+        ranges = [CUDACore.captured_launch(node).known_values for node in CUDACore.nodes(graph)]
+        in_a = CUDACore.alias_extent(cudaconvert(a))
+        start = first(CUDACore.alias_extent(cudaconvert(b)))
+        @test ranges == [[in_a], [in_a, (start, start + 16)], []]
+        @test CUDACore.storing_known_values(() -> 3, (a,)) == 3    # not capturing
+    finally
+        CUDACore.RECORD_LAUNCHES[] = false
+    end
+end
+
+@testset "replacing a graph" begin
+    a = CUDA.zeros(Int, 4)
+    add_kernel(a, n) = (@inbounds a[threadIdx().x] += n; nothing)
+    one_by_one = capture() do
+        @cuda threads=4 add_kernel(a, 1)
+        @cuda threads=4 add_kernel(a, 2)
+    end
+    at_once = capture(() -> (@cuda threads=4 add_kernel(a, 3)))
+    replaced = Ref(0)
+    CUDACore.GRAPH_REWRITE_HOOK[] = (f, graph) -> (replaced[] += 1; f(true, at_once))
+    try
+        exec = instantiate(one_by_one)
+        exec()
+        @test Array(a) == fill(3, 4)
+        @test update(exec, one_by_one)
+        @test replaced[] == 2
+        exec()
+        @test Array(a) == fill(6, 4)
+
+        # its nodes are not those of the graph that was instantiated
+        node = first(CUDACore.nodes(one_by_one))
+        @test_throws ArgumentError update!(() -> (@cuda threads=4 add_kernel(a, 1)), exec, node)
+        @test length(CUDACore.nodes(one_by_one)) == 2
+    finally
+        CUDACore.GRAPH_REWRITE_HOOK[] = nothing
+    end
+end
+
 if CUDA.driver_version() >= v"12.4"
 @testset "a loop that starts with a kernel" begin
     function halve(condition, x, count, limit)
