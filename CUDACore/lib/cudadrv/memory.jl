@@ -127,6 +127,27 @@ Base.pointer(mem::VMMDeviceMemory) = mem.ptr
 Base.sizeof(mem::VMMDeviceMemory) = mem.bytesize
 is_compressed(mem::VMMDeviceMemory) = mem.compressed
 
+# Memory of `alloc_vmm` that was wrapped as device memory doesn't remember what it is, so ask
+# the driver, which knows the allocation behind an address if `cuMemMap` put it there
+function is_compressed(mem::DeviceMemory)
+    handle = Ref{CUmemGenericAllocationHandle}(0)
+    pointer(mem) == CU_NULL && return false
+    res = unchecked_cuMemRetainAllocationHandle(handle, reinterpret(Ptr{Cvoid}, pointer(mem)))
+    res == SUCCESS || return false
+    try
+        return compression_granted(handle[])
+    finally
+        cuMemRelease(handle[])
+    end
+end
+is_compressed(::AbstractMemory) = false
+
+function compression_granted(handle::CUmemGenericAllocationHandle)
+    prop = Ref(CUmemAllocationProp(ntuple(_ -> UInt8(0), Val(32))))
+    cuMemGetAllocationPropertiesFromHandle(prop, handle)
+    return prop[].allocFlags.compressionType == Cuchar(CU_MEM_ALLOCATION_COMP_GENERIC)
+end
+
 function Base.show(io::IO, mem::VMMDeviceMemory)
     comp = mem.compressed ? "compressed" : "uncompressed"
     @printf(io, "VMMDeviceMemory(%s [%s mapped, %s] at %p)",
@@ -254,14 +275,11 @@ function alloc_vmm(bytesize::Integer; dev::CuDevice=device(),
     handle = handle_ref[]
 
     # Verify granted allocation properties from the driver (mandatory per CUDA VMM spec)
-    out_prop_ref = Ref(CUmemAllocationProp(ntuple(_ -> UInt8(0), Val(32))))
     granted_compressed = false
     va_ptr = CUdeviceptr(0)
     mapped = false
     try
-        cuMemGetAllocationPropertiesFromHandle(out_prop_ref, handle)
-        granted_compressed =
-            out_prop_ref[].allocFlags.compressionType == Cuchar(CU_MEM_ALLOCATION_COMP_GENERIC)
+        granted_compressed = compression_granted(handle)
 
         # Reserve granularity-aligned (typically 2 MiB) virtual address range
         va_ref = Ref{CUdeviceptr}(0)

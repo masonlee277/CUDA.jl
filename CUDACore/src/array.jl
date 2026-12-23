@@ -209,8 +209,18 @@ function zeros_vmm(::Type{T}, dims::Dims{N}; compress::Bool=true, fallback::Bool
                    as_device_memory::Bool=false) where {T,N}
   bytes = prod(dims) * aligned_sizeof(T)
   mem = relaxed_capture_mode() do
-    alloc_vmm(bytes; compress, fallback)
+    # the driver doesn't take memory that our pool still holds, so give that back before
+    # giving up, like for other allocations
+    retry_reclaim(isnothing) do
+      try
+        alloc_vmm(bytes; compress, fallback)
+      catch err
+        err isa OutOfGPUMemoryError || rethrow()
+        nothing
+      end
+    end
   end
+  mem === nothing && throw(OutOfGPUMemoryError(bytes))
   arr = wrap_vmm_array(mem, T, dims; own=true, as_device_memory)
   fill!(arr, zero(T))
   return arr
@@ -490,7 +500,7 @@ memory_type(::Type{<:CuArray{<:Any,<:Any,M}}) where {M} = @isdefined(M) ? M : An
 is_device(a::CuArray) = memory_type(a) == DeviceMemory || memory_type(a) == VMMDeviceMemory
 is_unified(a::CuArray) = memory_type(a) == UnifiedMemory
 is_host(a::CuArray) = memory_type(a) == HostMemory
-is_compressed(a::CuArray) = a.data[].mem isa VMMDeviceMemory && is_compressed(a.data[].mem)
+is_compressed(a::CuArray) = is_compressed(a.data[].mem)
 
 
 ## derived types
