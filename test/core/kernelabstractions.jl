@@ -155,6 +155,47 @@ end
     @test_throws "unsupported keyword argument" divide!(CUDABackend(; precdiv=0))(out, a, b; ndrange=4)
 end
 
+# (`exp` and `cbrt` are functions of libdevice that the options replace, `atan` and `hypot` divide and have a root)
+transcendental(a, b) = (a / b, 1 / sqrt(a), exp(b) + cbrt(a), atan(b, a) + hypot(a, b), a^b)
+
+KA.@kernel function transcendental!(out, a, b)
+    i = KA.@index(Global)
+    @inbounds out[i] = transcendental(a[i], b[i])
+end
+
+KA.@kernel function transcendental_twice!(out, out_also, a, b, name, name_also)
+    i = KA.@index(Global)
+    @inbounds out[i] = CUDACore.GPUCompiler.with_math(transcendental, name, a[i], b[i])
+    @inbounds out_also[i] = CUDACore.GPUCompiler.with_math(transcendental, name_also, a[i], b[i])
+end
+
+@testset "one kernel of two that divide in different ways" begin
+    using CUDACore.CUDAKernels: joined_backend
+    exact = CUDABackend(; maxregs=32)
+    fast = CUDABackend(; prec_div=0, math_diet=:sfu_diet_keep_pow, codegen=:nvvm)
+    corrected = CUDABackend(; shared_recip=:rcp_2nr_markstein_all, lsr=false, maxregs=64)
+
+    @test first(joined_backend(exact, fast)) == fast
+    @test first(joined_backend(exact, corrected)) == corrected
+    @test joined_backend(exact, CUDABackend(; ftz=true)) === nothing
+    @test joined_backend(exact, CUDABackend(; fastmath=true)) === nothing
+
+    n = 2^16
+    a, b = CuArray(exp.(range(-80f0, 80f0, n))), CuArray(Float32.(20 .* sin.(1:n)))
+    function alone(backend)
+        out = CuArray{NTuple{5,Float32}}(undef, n)
+        transcendental!(backend)(out, a, b; ndrange=n)
+        return reinterpret(UInt32, Array(out))
+    end
+    @test alone(exact) != alone(fast)
+    for backends in ((exact, fast), (fast, corrected), (corrected, exact))
+        backend, names = joined_backend(backends...)
+        outs = map(_ -> CuArray{NTuple{5,Float32}}(undef, n), backends)
+        transcendental_twice!(backend)(outs..., a, b, map(Val, names)...; ndrange=n)
+        @test map(out -> reinterpret(UInt32, Array(out)), outs) == map(alone, backends)
+    end
+end
+
 KA.@kernel function store_global_linear!(A)
     I = KA.@index(Global, Linear)
     @inbounds A[I] = I

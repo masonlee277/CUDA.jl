@@ -1,7 +1,7 @@
 module CUDAKernels
 
 using ..CUDACore
-using ..CUDACore: @device_override, default_memory, UnifiedMemory, GPUArrays, i32, compute_capability, PrecompileTools
+using ..CUDACore: @device_override, GPUCompiler, default_memory, UnifiedMemory, GPUArrays, i32, compute_capability, PrecompileTools
 using GPUToolbox: @sv_str
 
 import KernelInterface as KI
@@ -63,6 +63,39 @@ CUDABackend(prefer_blocks, always_inline, fastmath) =
     CUDABackend(; prefer_blocks, always_inline, fastmath)
 CUDABackend(prefer_blocks, always_inline, fastmath, rdc) =
     CUDABackend(; prefer_blocks, always_inline, fastmath, rdc)
+
+# options of the compiler that don't change what a kernel computes
+const OPTIONS_WITHOUT_BITS = (:lsr, :cold_outline, :dual_scalar_slp, :sparse_warp, :inline_helpers,
+                              :target_aware_tm, :llvmgpu_mid_o3)
+
+math_options(backend::CUDABackend) = GPUCompiler.MathOptions(
+    something(get(backend.options, :prec_div, nothing), CUDACore.DEFAULT_PREC_DIV[], backend.fastmath ? 0 : 2),
+    get(backend.options, :math_diet, :none),
+    get(backend.options, :shared_recip, CUDACore.DEFAULT_SHARED_RECIP[]))
+
+"""
+    joined_backend(backends::CUDABackend...)
+
+The back-end for one kernel that does the work of kernels with these, and for each of them the name of its
+accuracy, or `nothing` if it is that of the new kernel. Called through [`GPUCompiler.with_math`](@ref) with
+these names, all of them compute the bits that they compute alone. The options are those of the least
+accurate kernel, without a limit on registers that is lower than what another one may take. Returns
+`nothing` if the kernels differ in options that belong to a whole kernel, e.g. if only one of them flushes
+subnormal numbers.
+"""
+function joined_backend(backends::CUDABackend...)
+    of_a_whole_kernel(b) = (b.always_inline, b.fastmath, b.rdc, b.clustersize, b.prefer_blocks,
+                            Base.structdiff(b.options, NamedTuple{(:prec_div, :math_diet, :shared_recip, OPTIONS_WITHOUT_BITS...)}))
+    allequal(map(of_a_whole_kernel, backends)) || return nothing
+    maths = map(math_options, backends)
+    least_accurate = argmax(map(GPUCompiler.accuracy_loss, maths))
+    (; prefer_blocks, always_inline, fastmath, rdc, codegen, clustersize, options) = backends[least_accurate]
+    limits = map(b -> b.maxregs, backends)
+    maxregs = any(isnothing, limits) ? nothing : maximum(limits)
+    return CUDABackend(prefer_blocks, always_inline, fastmath, rdc, maxregs, codegen, clustersize, options),
+           map(math -> math == maths[least_accurate] ? nothing : Symbol(math), maths)
+end
+@public joined_backend
 
 @inline KI.allocate(::CUDABackend, ::Type{T}, dims::Tuple; unified::Bool = false) where T = CuArray{T, length(dims), unified ? UnifiedMemory : default_memory}(undef, dims)
 
