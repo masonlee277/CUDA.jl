@@ -1,6 +1,6 @@
-using CUDA
+using CUDA, GPUCompiler
 using CUDACore: CUDACore, CuDim3, GOES_UP_COLUMNS, GroupOrder, HostKernel, IN_ORDER, LEVELS_OF_A_BLOCK, OPEN_PAGES, REUSED_L2, band_rows,
-                in_bands, in_columns, levels_of_a_block, order_blocks, pages_of_a_level
+                in_bands, in_columns, levels_of_a_block, order_blocks, pages_of_a_level, without_costly_limit
 
 # where a block computes, as a kernel gets it from a compiler pass
 @inline function place_of_block(order::GroupOrder, y::UInt32, z::UInt32)
@@ -141,4 +141,18 @@ end
     finally
         REUSED_L2[] = nothing
     end
+end
+
+# A compiler pass can only ask for a limit of registers. `ptxas` says what it costs
+@testset "limits of registers that a pass asks for" begin
+    job_with(; options...) = GPUCompiler.CompilerJob(CUDACore.methodinstance(typeof(identity), Tuple{Nothing}),
+                                                     CUDACore._compiler_config(nothing; arch=CUDACore.SMVersion("90"), options...))
+    code = ".visible .entry f(\n\t.param .u64 a\n)\n.maxnreg 64\n{\n\tret;\n}"
+    log(bytes) = "ptxas info    : Function properties for f\n    $bytes bytes stack frame, $bytes bytes spill stores, $bytes bytes spill loads\n"
+    @test without_costly_limit(job_with(), code, log(0)) === nothing
+    @test without_costly_limit(job_with(), code, log(16)) === nothing
+    @test without_costly_limit(job_with(), code, log(24)) == replace(code, ".maxnreg 64" => "")
+    # not one that the launch asked for, and nothing to take back without one
+    @test without_costly_limit(job_with(maxregs=64), code, log(24)) === nothing
+    @test without_costly_limit(job_with(), replace(code, ".maxnreg 64" => ""), log(24)) === nothing
 end

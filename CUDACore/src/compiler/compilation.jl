@@ -738,6 +738,18 @@ end
 end
 
 # run `ptxas` on PTX code. returns the file with the machine code.
+# A compiler pass can ask for a limit of registers, so that more threads fit. It can't know what `ptxas` then has to
+# spill: with more bytes than this for a thread, it assembles the kernel without the limit.
+const MOST_BYTES_FOR_A_LIMIT = 16
+
+# The PTX code without the limit of registers that a pass asked for, if that spills. `nothing` if it can stay
+function without_costly_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString)
+    job.config.target.maxregs === nothing || return nothing     # (the launch asked for it)
+    occursin(r"\.maxnreg\s+\d+", asm) || return nothing
+    spilled = [parse(Int, m[1]) for m in eachmatch(r"(\d+) bytes spill (?:stores|loads)", log)]
+    return maximum(spilled; init=0) > MOST_BYTES_FOR_A_LIMIT ? replace(asm, r"\.maxnreg\s+\d+" => "") : nothing
+end
+
 function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
     # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
     ptx_input = tempname(cleanup=false) * ".ptx"
@@ -777,6 +789,11 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
         @debug "PTX compiler log:\n" * log _group=:CUDA
     end
     rm(ptx_input)
+    unlimited = without_costly_limit(job, asm, log)
+    if unlimited !== nothing
+        rm(ptxas_output; force=true)
+        return run_ptxas(job, unlimited, options)
+    end
     return ptxas_output
 end
 
