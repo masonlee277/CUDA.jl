@@ -109,7 +109,7 @@ const SWITCHES = Ref(zero(UInt))
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
-    ARGUMENT_SAME_POINTERS[] = GPUCompiler.is_enabled("F128")
+    ARGUMENT_SAME_POINTERS[] = "F128" in GPUCompiler.listed_names("AEOLUS_INFRA_ENABLE")
     return
 end
 

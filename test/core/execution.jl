@@ -2443,19 +2443,21 @@ end
         same_pointers(args) = CUDACore.GPUCompiler.kernel_argument_same_pointers(CUDACore.GPUCompiler.CompilerJob(
             CUDACore.GPUCompiler.methodinstance(typeof(tuple_store_then_load), typeof(args)),
             CUDACore.compiler_config(device(); alias_key=CUDACore.alias_key(tuple_store_then_load, args))))
-        let a = CUDA.zeros(Float32, 32), b = CUDA.zeros(Float32, 32), width = sizeof(cudaconvert(a))
-            @test same_pointers(cudaconvert(((a, b, a),))) == [(2, 2width, 2, 0)]
-            @test same_pointers(cudaconvert(((a, b, view(a, 2:32)),))) === nothing         # begins elsewhere
-            @test same_pointers(cudaconvert(((a, b, view(a, 1:16)),))) == [(2, 2width, 2, 0)] # begins there, too
-            @test same_pointers(cudaconvert(((a, b),))) === nothing
-            @test CUDACore.alias_key(tuple_store_then_load, cudaconvert(((a, b, a),))) !=
-                  CUDACore.alias_key(tuple_store_then_load, cudaconvert(((a, b, view(a, 2:32)),)))
-            @test same_pointers(cudaconvert((ntuple(n -> n in (3, 90) ? a : CUDA.zeros(Float32, 32), 94),))) == [(2, 89width, 2, 2width)]
+        let a = CUDA.zeros(Float32, 32), b = CUDA.zeros(Float32, 32), width = sizeof(cudaconvert(a)), before = CUDACore.ARGUMENT_SAME_POINTERS[]
             CUDACore.ARGUMENT_SAME_POINTERS[] = false
+            @test same_pointers(cudaconvert(((a, b, a),))) === nothing
+            CUDACore.ARGUMENT_SAME_POINTERS[] = true
             try
-                @test same_pointers(cudaconvert(((a, b, a),))) === nothing
+                @test same_pointers(cudaconvert(((a, b, a),))) == [(2, 2width, 2, 0)]
+                @test same_pointers(cudaconvert(((a, b, view(a, 2:32)),))) === nothing         # begins elsewhere
+                @test same_pointers(cudaconvert(((a, b, view(a, 1:16)),))) == [(2, 2width, 2, 0)] # begins there, too
+                @test same_pointers(cudaconvert(((a, b),))) === nothing
+                @test CUDACore.alias_key(tuple_store_then_load, cudaconvert(((a, b, a),))) !=
+                      CUDACore.alias_key(tuple_store_then_load, cudaconvert(((a, b, view(a, 2:32)),)))
+                @test same_pointers(cudaconvert((ntuple(n -> n in (3, 90) ? a : CUDA.zeros(Float32, 32), 94),))) ==
+                      [(2, 89width, 2, 2width)]
             finally
-                CUDACore.ARGUMENT_SAME_POINTERS[] = true
+                CUDACore.ARGUMENT_SAME_POINTERS[] = before
             end
         end
 

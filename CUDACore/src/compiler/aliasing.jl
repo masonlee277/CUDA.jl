@@ -73,9 +73,10 @@ end
     CUDACore.ARGUMENT_SAME_POINTERS
 
 Whether to specialize kernels on which of the arrays in their arguments are the same one, so that they load and compute
-with it only once. Listing `F128` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
+with it only once. Off, since few kernels compute with the same array in several places. Listing `F128` in the environment
+variable `AEOLUS_INFRA_ENABLE` when Julia starts turns it on.
 """
-const ARGUMENT_SAME_POINTERS = Ref(true)
+const ARGUMENT_SAME_POINTERS = Ref(false)
 
 # byte offset of the global-memory pointer in a leaf device-array type `T`, or `nothing`
 # if `T` is not a leaf. custom device-array types can extend this together with
