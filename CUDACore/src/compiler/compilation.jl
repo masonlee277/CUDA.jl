@@ -106,6 +106,7 @@ const SWITCHES = Ref(zero(UInt))
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
+    FEWER_REGISTERS[] = GPUCompiler.is_enabled("F112")
     return
 end
 
@@ -777,7 +778,51 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
         @debug "PTX compiler log:\n" * log _group=:CUDA
     end
     rm(ptx_input)
-    return ptxas_output
+    return ptxas_output, log
+end
+
+# How many warps an SM has room for if each thread takes so many registers. An SM of any GPU since
+# Volta has 65536 registers and runs at most 64 warps, which its four schedulers share evenly.
+warps_that_fit(registers) = min(64, 65536 ÷ (32 * registers)) & ~3
+
+"""
+    CUDACore.FEWER_REGISTERS[] = false
+
+Take `maxregs` as the number of registers, and not as the most that a kernel may have. Listing `F112` in the
+environment variable `AEOLUS_INFRA_DISABLE` when Julia starts does the same.
+"""
+const FEWER_REGISTERS = Ref(true)
+
+# A kernel gets a limit of registers so that more warps fit, which hide each other's waits for memory. How low
+# it can be differs between the kernels that share an option, and between the versions of one kernel. So this
+# assembles such a kernel again with room for more warps, as long as it doesn't spill more than with its limit.
+function assemble_with_few_registers(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
+    output, log = run_ptxas(job, asm, options)
+    (FEWER_REGISTERS[] && job.config.target.maxregs !== nothing) || return output
+    registers, spilled = register_use(log)
+    while true
+        fewer = 8 * ((registers - 1) ÷ 8)
+        while fewer > 16 && warps_that_fit(fewer) == warps_that_fit(registers)
+            fewer -= 8
+        end
+        # (with 32 registers, all warps fit)
+        warps_that_fit(fewer) > warps_that_fit(registers) || return output
+        candidate, log = run_ptxas(job, replace(asm, r"\.maxnreg\s+\d+" => ".maxnreg $fewer"), options)
+        used, spilled_now = register_use(log)
+        if spilled_now > spilled || warps_that_fit(used) <= warps_that_fit(registers)
+            rm(candidate)
+            return output
+        end
+        rm(output)
+        output, registers = candidate, used
+    end
+end
+
+# the registers of a thread and the bytes that it spills, as `ptxas --verbose` says
+function register_use(log::String)
+    registers = maximum(m -> parse(Int, m[1]), eachmatch(r"Used (\d+) registers", log); init=0)
+    spilled = sum(m -> parse(Int, m[1]), eachmatch(r"(\d+) bytes spill (?:stores|loads)", log); init=0)
+    return registers, spilled
 end
 
 function ptxas_options(@nospecialize(job::CompilerJob), rdc::Bool)
@@ -836,7 +881,7 @@ function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
     params = job.config.params
     key = (asm, options, params.ptxas_flags, cpu_name(params.sm), compiler_version())
     return kept_machine_code(key) do
-        cubin = run_ptxas(job, asm, options)
+        cubin, _ = run_ptxas(job, asm, options)
         try
             read(`$nvdisasm --print-code --print-line-info-ptx $cubin`, String)
         finally
@@ -855,7 +900,7 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     ptxas_opts = ptxas_options(job, rdc)
     nvlink_opts = job.config.debug_level >= 2 ? ["--debug"] : String[]
 
-    ptxas_output = run_ptxas(job, asm, ptxas_opts)
+    ptxas_output = assemble_with_few_registers(job, asm, ptxas_opts)
 
     # link device libraries, if necessary
     #
