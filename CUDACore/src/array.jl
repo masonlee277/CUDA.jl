@@ -228,9 +228,10 @@ end
 """
     compress!(a::CuArray) -> Bool
 
-Move the contents of `a` to memory that the hardware compresses without loss, if the device has
-it, and return whether `a` is there now. Not done if another array shares the memory of `a`, or
-if `a` is only a part of it. The address changes, so call this before a graph is captured.
+Move the contents of `a` to memory that the hardware compresses without loss, and return whether
+`a` is there now. `a` stays where it is if the device doesn't have such memory or refuses it, if
+there is no room for a second array of its size, or if another array shares its memory. The
+address changes, so call this before a graph is captured.
 """
 function compress!(a::CuArray{T}) where {T}
   is_compressed(a) && return true
@@ -238,7 +239,12 @@ function compress!(a::CuArray{T}) where {T}
   movable = isbitstype(T) && a.offset == 0 && data[].mem isa DeviceMemory &&
             data.rc.count[] == 1
   (movable && supports_generic_compression()) || return false
-  new = zeros_vmm(T, size(a); as_device_memory=true)
+  new = try
+    zeros_vmm(T, size(a); as_device_memory=true)
+  catch err
+    err isa OutOfGPUMemoryError || rethrow()
+    return false          # there is no room for both, so `a` stays where it is
+  end
   if is_compressed(new)
     copyto!(new, a)
     a.data = copy(new.data)
