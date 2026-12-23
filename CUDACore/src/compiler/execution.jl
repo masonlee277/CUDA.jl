@@ -193,10 +193,10 @@ function compile_call_ptx(call::KernelCall{LLVMBackend}; kwargs...)
     akw = _aliasing_compile_kwargs(call.f, call.arguments)
     source = methodinstance(device_type(typeof(call.f)), device_type(tt))
     raw_kw = merge(akw, values(kwargs))
-    eff_kw = apply_policy(source, raw_kw)
-    config = _compiler_config(nothing; eff_kw...)
-    job = CompilerJob(source, config)
-    return emit_ptx(job), job
+    return with_accuracies(source, apply_policy(source, raw_kw)) do eff_kw
+        job = CompilerJob(source, _compiler_config(nothing; eff_kw...))
+        emit_ptx(job), job
+    end
 end
 
 # `Tuple{map(Core.Typeof, args)...}`, without mapping or splatting
@@ -1245,7 +1245,12 @@ end
 # that they are compiled once rather than for every kernel
 function cufunction_link(source::Core.MethodInstance; kwargs...)
     cuda = active_state()
-    eff_kwargs = apply_policy(source, values(kwargs))
+    return with_accuracies(source, apply_policy(source, values(kwargs))) do eff_kwargs
+        cufunction_link(cuda, source, values(kwargs), eff_kwargs)
+    end
+end
+
+function cufunction_link(cuda, source::Core.MethodInstance, kwargs::NamedTuple, eff_kwargs::NamedTuple)
     config = compiler_config(cuda.device; eff_kwargs...)::CUDACompilerConfig
     # Target selection may retain a PTX-compatible target for reflection, but
     # executing a kernel requires a cubin that loads on this device.
@@ -1265,7 +1270,7 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         # session-local, so they live in the results struct's linear cache rather than being
         # persisted; the scan is almost always over a single entry (one `===` comparison).
         ctx = cuda.context
-        respecialize_kw = Base.structdiff(values(kwargs), NamedTuple{(:alias_key, :alias_streaming_mask, :argument_bounds)})
+        respecialize_kw = Base.structdiff(kwargs, NamedTuple{(:alias_key, :alias_streaming_mask, :argument_bounds)})
         for (cached_ctx, fun, state) in res.kernels
             cached_ctx === ctx &&
                 return LinkedKernel(fun, state, res.param_spill, respecialize_kw,

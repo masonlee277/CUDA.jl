@@ -137,6 +137,50 @@ function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
 end
 
 """
+    CUDACore.name_accuracy!(name::Symbol, math::GPUCompiler.MathOptions; kernel=(;), without_shared_memory=(;))
+
+What the accuracy `name` is, which calculations in kernels can ask for with `GPUCompiler.with_accuracy`. A kernel for which the caller
+says nothing about its accuracy is compiled for the least accurate one of its calculations, with the options in `kernel`, and also those
+in `without_shared_memory` if it uses none. Its other calculations keep their own accuracy, and what is in none of them is exact.
+"""
+function name_accuracy!(name::Symbol, math::GPUCompiler.MathOptions; kernel::NamedTuple=(;), without_shared_memory::NamedTuple=(;))
+    known = get(ACCURACIES, name, nothing)
+    new = (; math, kernel, without_shared_memory)
+    known === nothing || known == new || isempty(ACCURACIES_NEEDED) ||
+        throw(ArgumentError("the accuracy `$name` can't change after a kernel was compiled that has it"))
+    ACCURACIES[name] = new
+    return
+end
+@public name_accuracy!
+const ACCURACIES = Dict{Symbol,@NamedTuple{math::GPUCompiler.MathOptions, kernel::NamedTuple, without_shared_memory::NamedTuple}}()
+const ACCURACIES_NEEDED = Dict{Core.MethodInstance,GPUCompiler.AccuraciesNeeded}()      # what is known about kernels, from compiling them once
+
+# `f(kw)` with the options for the calculations in a kernel that name their accuracy, of which the first try tells
+function with_accuracies(f, source::Core.MethodInstance, kw::NamedTuple)
+    # the caller says how accurate the kernel is
+    any(option -> get(kw, option, nothing) !== nothing, (:prec_div, :math_diet, :shared_recip, :accuracies)) && return f(merge((; accuracies=()), kw))
+    needed = @lock ACCURACIES_LOCK get(ACCURACIES_NEEDED, source, nothing)
+    if needed === nothing
+        try
+            return f(kw)
+        catch err
+            err isa GPUCompiler.AccuraciesNeeded || rethrow()
+            needed = err
+        end
+        @lock ACCURACIES_LOCK ACCURACIES_NEEDED[source] = needed
+    end
+    for name in needed.names
+        haskey(ACCURACIES, name) || error("$source has a calculation with the accuracy `$name`, and nobody has said what that is, see `CUDACore.name_accuracy!`")
+    end
+    least = ACCURACIES[argmax(name -> GPUCompiler.accuracy_loss(ACCURACIES[name].math), needed.names)]
+    (; prec_div, math_diet, shared_recip) = least.math
+    options = merge((; prec_div, math_diet, shared_recip, accuracies=Tuple(name => ACCURACIES[name].math for name in needed.names)),
+                    least.kernel, needed.shared_memory ? (;) : least.without_shared_memory)
+    return f(merge(options, NamedTuple(k => v for (k, v) in pairs(kw) if v !== nothing)))
+end
+const ACCURACIES_LOCK = ReentrantLock()
+
+"""
     CUDACore.KERNEL_CACHE
 
 Optional cache of compiled kernels that outlives the session, or `nothing` (the default). It is
