@@ -17,6 +17,7 @@ end
         ptxas info    : Used 96 registers
         """
     @test register_use(log) == (96, 40)
+    @test register_use(strip(log)) == (96, 40)      # as `run_and_collect` returns it
     @test register_use("") == (0, 0)
 end
 
