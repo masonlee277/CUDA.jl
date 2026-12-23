@@ -819,7 +819,7 @@ function assemble_with_few_registers(@nospecialize(job::CompilerJob), asm::Strin
 end
 
 # the registers of a thread and the bytes that it spills, as `ptxas --verbose` says
-function register_use(log::String)
+function register_use(log::AbstractString)
     registers = maximum(m -> parse(Int, m[1]), eachmatch(r"Used (\d+) registers", log); init=0)
     spilled = sum(m -> parse(Int, m[1]), eachmatch(r"(\d+) bytes spill (?:stores|loads)", log); init=0)
     return registers, spilled
