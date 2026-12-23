@@ -155,8 +155,8 @@ end
     @test_throws "unsupported keyword argument" divide!(CUDABackend(; precdiv=0))(out, a, b; ndrange=4)
 end
 
-# (`exp` and `cbrt` are functions of libdevice, which the options replace, and `log` divides in neither)
-transcendental(a, b) = (a / b, 1 / sqrt(a), exp(b) + cbrt(a), a^b)
+# (`exp` and `cbrt` are functions of libdevice that the options replace, `atan` and `hypot` divide and have a root)
+transcendental(a, b) = (a / b, 1 / sqrt(a), exp(b) + cbrt(a), atan(b, a) + hypot(a, b), a^b)
 
 KA.@kernel function transcendental!(out, a, b)
     i = KA.@index(Global)
@@ -183,14 +183,14 @@ end
     n = 2^16
     a, b = CuArray(exp.(range(-80f0, 80f0, n))), CuArray(Float32.(20 .* sin.(1:n)))
     function alone(backend)
-        out = CuArray{NTuple{4,Float32}}(undef, n)
+        out = CuArray{NTuple{5,Float32}}(undef, n)
         transcendental!(backend)(out, a, b; ndrange=n)
         return reinterpret(UInt32, Array(out))
     end
     @test alone(exact) != alone(fast)
     for backends in ((exact, fast), (fast, corrected), (corrected, exact))
         backend, names = joined_backend(backends...)
-        outs = map(_ -> CuArray{NTuple{4,Float32}}(undef, n), backends)
+        outs = map(_ -> CuArray{NTuple{5,Float32}}(undef, n), backends)
         transcendental_twice!(backend)(outs..., a, b, map(Val, names)...; ndrange=n)
         @test map(out -> reinterpret(UInt32, Array(out)), outs) == map(alone, backends)
     end
