@@ -59,9 +59,10 @@ in_bands(blocks::CuDim3, rows::Int) =
     ((Int(blocks.x), rows * Int(blocks.z), cld(Int(blocks.y), rows)),
      GroupOrder(cld(Int64(1) << 32, rows), rows, 0, blocks.y))
 
-# What the pass leaves with a kernel whose blocks can compute several levels, one after the other. They keep what the next
-# level needs again, so the more levels a block has, the less is computed twice.
-const GOES_UP_COLUMNS = typemax(UInt32)
+# What the pass leaves with a kernel whose blocks can compute several levels, one after the other: this bit, and how many
+# bytes a cell has on one level in all arrays that the kernel reaches. A block keeps what its next level needs again, so
+# the more levels it has, the less is computed twice.
+const GOES_UP_COLUMNS = 0x80000000
 
 """
     CUDACore.LEVELS_OF_A_BLOCK[] = levels
@@ -76,16 +77,36 @@ const LEVELS_OF_A_BLOCK = Ref{Union{Nothing,Int}}(nothing)
 const FEWEST_LEVELS = 8
 
 """
-    levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors)
+    CUDACore.OPEN_PAGES[] = pages
+
+How many pages of 2 MiB a launch may work on at the same time. `nothing`, the default, is right for ordinary memory.
+Memory that the hardware compresses is several times slower where a launch works on too many of its pages. On an H100,
+random lines of 512 pages came as fast as ever, those of 1024 pages at a third. Blocks that go up 100 levels of 16
+arrays, each at a level of its own, have 1600 pages open. So who puts arrays into such memory sets this, for an H100
+to about 256, as each block may reach two pages of a level. This is read at each launch.
+"""
+const OPEN_PAGES = Ref{Union{Nothing,Int}}(nothing)
+
+"""
+    levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors; bytes_of_cell=0, pages=nothing)
 
 As many levels as leave two rounds of all the 64 warps that a multiprocessor holds: threads that go up a column wait more
-often than those of a single level, so others have to be there.
+often than those of a single level, so others have to be there. And at most as many as keep the launch on so many
+`pages`, if each block is at a level of its own, and a cell has `bytes_of_cell` on each level.
 """
-function levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors)
-    levels = Int(blocks.z)
+function levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors; bytes_of_cell=0, pages=nothing)
+    levels, cells = Int(blocks.z), Int(blocks.x) * blocks.y * threads.x * threads.y
     warps = levels * Int(blocks.x) * blocks.y * cld(Int(threads.x) * threads.y * threads.z, 32)
     most = min(levels, warps ÷ (2 * 64 * multiprocessors))
-    return most < FEWEST_LEVELS ? 1 : most
+    if pages !== nothing && bytes_of_cell > 0
+        # the blocks that run at the same time stand in a few rows, so one page of a large level, and as if all numbers
+        # had 32 bits
+        pages_of_level = bytes_of_cell * min(1 / 4, cells / 2^21)
+        most = min(most, floor(Int, pages / pages_of_level))
+    end
+    most < FEWEST_LEVELS && return 1
+    # blocks of the same height, so that the highest ones don't set out for a few levels
+    return cld(levels, cld(levels, most))
 end
 
 function in_columns(blocks::CuDim3, levels::Int)
@@ -103,9 +124,10 @@ end
 end
 
 @noinline function order_blocks(levels_in_use::UInt32, blocks::CuDim3, threads::CuDim3)
-    if levels_in_use == GOES_UP_COLUMNS
-        levels = something(LEVELS_OF_A_BLOCK[],
-                           levels_of_a_block(blocks, threads, attribute(device(), DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)))
+    if levels_in_use & GOES_UP_COLUMNS != 0
+        levels = @something LEVELS_OF_A_BLOCK[] levels_of_a_block(
+            blocks, threads, attribute(device(), DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+            bytes_of_cell=levels_in_use & ~GOES_UP_COLUMNS, pages=OPEN_PAGES[])
         return in_columns(blocks, levels)
     end
     rows = band_rows(levels_in_use, blocks, threads, reused_l2())
