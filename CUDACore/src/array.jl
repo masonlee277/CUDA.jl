@@ -1,6 +1,6 @@
 export CuArray, CuVector, CuMatrix, CuVecOrMat, CuVMMCompressedArray, cu, is_device, is_unified, is_host
 @public supports_hmm, enable_synchronization!, unsafe_free!, fill, ones, zeros, resize!,
-        zeros_vmm, wrap_vmm_array
+        zeros_vmm, wrap_vmm_array, compress!
 
 
 ## array type
@@ -225,6 +225,29 @@ function zeros_vmm(::Type{T}, dims::Dims{N}; compress::Bool=true, fallback::Bool
   fill!(arr, zero(T))
   return arr
 end
+"""
+    compress!(a::CuArray) -> Bool
+
+Move the contents of `a` to memory that the hardware compresses without loss, if the device has
+it, and return whether `a` is there now. Not done if another array shares the memory of `a`, or
+if `a` is only a part of it. The address changes, so call this before a graph is captured.
+"""
+function compress!(a::CuArray{T}) where {T}
+  is_compressed(a) && return true
+  data = a.data
+  movable = isbitstype(T) && a.offset == 0 && data[].mem isa DeviceMemory &&
+            data.rc.count[] == 1
+  (movable && supports_generic_compression()) || return false
+  new = zeros_vmm(T, size(a); as_device_memory=true)
+  if is_compressed(new)
+    copyto!(new, a)
+    a.data = copy(new.data)
+    GPUArrays.unsafe_free!(data)
+  end
+  unsafe_free!(new)
+  return is_compressed(a)
+end
+
 zeros_vmm(::Type{T}, dims::Vararg{Integer,N}; kwargs...) where {T,N} =
   zeros_vmm(T, convert(Dims{N}, dims); kwargs...)
 zeros_vmm(dims::Vararg{Integer,N}; kwargs...) where {N} =
