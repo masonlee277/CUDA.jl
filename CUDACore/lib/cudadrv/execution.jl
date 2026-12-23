@@ -39,7 +39,8 @@ end
 """
     launch(f::CuFunction; args...; blocks::CuDim=1, threads::CuDim=1,
            clustersize::CuDim=1, preferred_clustersize=nothing,
-           cluster_scheduling=:default, shared_memory_mode=:default,
+           cluster_scheduling=:default, nonportable_clusters=false,
+           shared_memory_mode=:default,
            cooperative=false, dependent=false, shmem=0, stream=stream())
 
 Low-level call to launch a CUDA function `f` on the GPU, using `blocks` and `threads` as
@@ -54,6 +55,8 @@ the blocks into the larger clusters where it has room, and into clusters of `clu
 otherwise. The kernel has to work with both, and must not be compiled for one cluster size.
 `cluster_scheduling` is `:default`, `:spread` or `:load_balancing`, or `:dsmem_locality` to
 prefer cores that are close to each other, which devices before compute capability 10.7 ignore.
+Clusters of more than 8 blocks don't fit every device, and are only launched with
+`nonportable_clusters=true`.
 
 `shared_memory_mode` is `:default`, `:portable`, `:nonportable` or `:oversized`. The last one
 allows blocks to use up to [`max_oversized_shared_memory`](@ref) bytes, at the expense of all but
@@ -89,6 +92,7 @@ end
                                  blocks::CuDim=1, threads::CuDim=1, clustersize::CuDim=1,
                                  preferred_clustersize::Union{Nothing,CuDim}=nothing,
                                  cluster_scheduling::Symbol=:default,
+                                 nonportable_clusters::Bool=false,
                                  shared_memory_mode::Symbol=:default,
                                  cooperative::Bool=false, dependent::Bool=false,
                                  shmem::Integer=0, stream::CuStream=stream())
@@ -138,6 +142,10 @@ end
     preferred_clusterdim === nothing || check_preferred_cluster(blockdim, clusterdim, preferred_clusterdim)
     policy = cluster_scheduling === :default ? nothing : cluster_scheduling_policy(capability(device()), cluster_scheduling)
     memory_mode = shared_memory_mode === :default ? nothing : shared_memory_mode_value(shared_memory_mode)
+
+    if nonportable_clusters && (clusterdim.x, clusterdim.y, clusterdim.z) != (1, 1, 1)
+        cuFuncSetAttribute(f, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1)
+    end
 
     attributes = Ref{NTuple{MAX_LAUNCH_ATTRIBUTES,CUlaunchAttribute}}()
     GC.@preserve attributes stream begin

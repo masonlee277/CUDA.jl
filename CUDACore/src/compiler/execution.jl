@@ -354,7 +354,7 @@ const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level,
                          :inline_helpers, :target_aware_tm, :llvmgpu_mid_o3,
                          :passes, :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
 const LAUNCH_ONLY_KWARGS = (:cooperative, :dependent, :blocks, :threads, :preferred_clustersize,
-                            :cluster_scheduling, :shared_memory_mode, :shmem, :stream)
+                            :cluster_scheduling, :nonportable_clusters, :shared_memory_mode, :shmem, :stream)
 const LAUNCH_KWARGS = (LAUNCH_ONLY_KWARGS..., :clustersize)
 
 
@@ -767,6 +767,8 @@ The following keyword arguments are supported:
   room; see [`launch`](@ref).
 - `cluster_scheduling` (default: `:default`): how to place the blocks of a cluster; one of
   `:default`, `:spread`, `:load_balancing` and `:dsmem_locality`.
+- `nonportable_clusters` (default: `false`): whether to allow clusters of more than 8 blocks, which
+  don't fit every device.
 - `shared_memory_mode` (default: `:default`): which amounts of dynamic shared memory to allow; one
   of `:default`, `:portable`, `:nonportable` and `:oversized`.
 - `shmem`(default: `0`): Amount of dynamic shared memory in bytes to allocate per thread block;
