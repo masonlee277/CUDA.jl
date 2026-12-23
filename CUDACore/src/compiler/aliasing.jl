@@ -8,7 +8,8 @@
 #
 # Key encoding (5 mutually disjoint representations):
 #   - `UInt64(0)`: no aliasing information (all leaves in one class, or < 2 leaves)
-#   - 2 <= L <= 16 (`MAX_ALIAS_LEAVES`): 4-bit class ids in `UInt64` (low nibble `0x0`)
+#   - 2 <= L <= 16 (`MAX_ALIAS_LEAVES`): 4-bit class ids in `UInt64` (low nibble `0x0`), or an
+#     `AliasPartition` if some of the arrays are the same one (see `with_same_pointers`)
 #   - 17 <= L <= 256 (`MAX_DISJOINT_LEAVES`): `ALL_DISJOINT_KEY` (`typemax(UInt64)`,
 #     low nibble `0xf`) when pairwise disjoint, or zero-alloc `AliasPartition`
 #     (`NTuple{32, UInt64}`, 1 byte per leaf, 1-based class id `1..255`) when partially
@@ -67,6 +68,15 @@ const ARGUMENT_BOUNDS = Ref(true)
 end
 @inline alias_streaming_aligned(a::ConstDeviceArray) = alias_streaming_aligned(a.a)
 @inline alias_streaming_aligned(::Any) = false
+
+"""
+    CUDACore.ARGUMENT_SAME_POINTERS
+
+Whether to specialize kernels on which of the arrays in their arguments are the same one, so that they load and compute
+with it only once. Off, since few kernels compute with the same array in several places. Listing `F128` in the environment
+variable `AEOLUS_INFRA_ENABLE` when Julia starts turns it on.
+"""
+const ARGUMENT_SAME_POINTERS = Ref(false)
 
 # byte offset of the global-memory pointer in a leaf device-array type `T`, or `nothing`
 # if `T` is not a leaf. custom device-array types can extend this together with
@@ -533,9 +543,10 @@ function alias_key(f::F, args::Tuple) where {F}
         L = length(starts)
         L > limit && return UInt64(0)
         if 2 <= L <= MAX_ALIAS_LEAVES
-            return alias_partition(starts, stops)
+            return with_same_pointers(alias_partition(starts, stops), starts)
         elseif MAX_ALIAS_LEAVES < L <= MAX_DISJOINT_LEAVES
-            return all_disjoint(starts, stops) ? ALL_DISJOINT_KEY : alias_partition_large(starts, stops)
+            all_disjoint(starts, stops) && return ALL_DISJOINT_KEY
+            return with_same_pointers(alias_partition_large(starts, stops), starts)
         else
             return UInt64(0)
         end
@@ -548,6 +559,33 @@ function alias_key(f::F, args::Tuple) where {F}
      _push_field_alias_extents!(scratch.starts, scratch.stops, args, limit)) || return UInt64(0)
     return _large_alias_key(scratch.starts, scratch.stops, scratch)
 end
+
+# `key` with a bit for every array that begins where the first one of its class does. An array without a class or
+# elements has a class of its own. The key is compared at every launch, so a kernel only runs with arrays that are the same.
+@inline function with_same_pointers(key::AliasKey, starts::NTuple{L,UInt}) where {L}
+    (ARGUMENT_SAME_POINTERS[] && key !== UInt64(0) && key !== ALL_DISJOINT_KEY) || return key
+    words = ntuple(_ -> UInt64(0), Val(ALIAS_PARTITION_WORDS))
+    same = ntuple(_ -> UInt64(0), Val(ALIAS_PARTITION_WORDS ÷ 8))
+    found = false
+    @inbounds for j in 1:L
+        c = _leaf_class(key, j)
+        w = ((j - 1) >> 3) + 1
+        words = Base.setindex(words, words[w] | (UInt64(c) << (((j - 1) & 7) << 3)), w)
+        i = 1
+        while _leaf_class(key, i) != c
+            i += 1
+        end
+        if i < j && starts[i] == starts[j]
+            w = ((j - 1) >> 6) + 1
+            same = Base.setindex(same, same[w] | (UInt64(1) << ((j - 1) & 63)), w)
+            found = true
+        end
+    end
+    return found ? AliasPartition(words, same) : key
+end
+
+@inline _leaf_class(key::AliasPartition, j::Int) = alias_class(key, j)
+@inline _leaf_class(key::UInt64, j::Int) = Int((key >> (4 * (j - 1))) & 0xf) + 1
 
 # compile-time count of alias leaves in a type `T`, mirroring `_alias_extents` without
 # querying `alias_pointer_offset` inside a `@generated` generator
@@ -750,6 +788,19 @@ function GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::CUDAKernel
     end
     return [(arg, offset, Int((key >> (4 * (j - 1))) & 0xf) + 1)
             for (j, (arg, offset, _)) in enumerate(leaves)]
+end
+
+function GPUCompiler.kernel_argument_same_pointers(@nospecialize(job::CUDAKernelJob))
+    key = job.config.params.alias_key
+    key isa AliasPartition && any(!iszero, key.same) || return nothing
+    leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
+    first_of_class = Dict{Int,Tuple{Int,Int}}()
+    same = NTuple{4,Int}[]
+    for (j, (arg, offset, _)) in enumerate(leaves)
+        first = get!(first_of_class, alias_class(key, j), (arg, offset))
+        (key.same[((j - 1) >> 6) + 1] >> ((j - 1) & 63)) & 1 == 1 && push!(same, (arg, offset, first...))
+    end
+    return same
 end
 
 function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::CUDAKernelJob))
