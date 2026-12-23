@@ -1,6 +1,6 @@
 export CuArray, CuVector, CuMatrix, CuVecOrMat, CuVMMCompressedArray, cu, is_device, is_unified, is_host
 @public supports_hmm, enable_synchronization!, unsafe_free!, fill, ones, zeros, resize!,
-        zeros_vmm, wrap_vmm_array
+        zeros_vmm, wrap_vmm_array, compress!
 
 
 ## array type
@@ -209,12 +209,45 @@ function zeros_vmm(::Type{T}, dims::Dims{N}; compress::Bool=true, fallback::Bool
                    as_device_memory::Bool=false) where {T,N}
   bytes = prod(dims) * aligned_sizeof(T)
   mem = relaxed_capture_mode() do
-    alloc_vmm(bytes; compress, fallback)
+    # the driver doesn't take memory that our pool still holds, so give that back before
+    # giving up, like for other allocations
+    retry_reclaim(isnothing) do
+      try
+        alloc_vmm(bytes; compress, fallback)
+      catch err
+        err isa OutOfGPUMemoryError || rethrow()
+        nothing
+      end
+    end
   end
+  mem === nothing && throw(OutOfGPUMemoryError(bytes))
   arr = wrap_vmm_array(mem, T, dims; own=true, as_device_memory)
   fill!(arr, zero(T))
   return arr
 end
+"""
+    compress!(a::CuArray) -> Bool
+
+Move the contents of `a` to memory that the hardware compresses without loss, if the device has
+it, and return whether `a` is there now. Not done if another array shares the memory of `a`, or
+if `a` is only a part of it. The address changes, so call this before a graph is captured.
+"""
+function compress!(a::CuArray{T}) where {T}
+  is_compressed(a) && return true
+  data = a.data
+  movable = isbitstype(T) && a.offset == 0 && data[].mem isa DeviceMemory &&
+            data.rc.count[] == 1
+  (movable && supports_generic_compression()) || return false
+  new = zeros_vmm(T, size(a); as_device_memory=true)
+  if is_compressed(new)
+    copyto!(new, a)
+    a.data = copy(new.data)
+    GPUArrays.unsafe_free!(data)
+  end
+  unsafe_free!(new)
+  return is_compressed(a)
+end
+
 zeros_vmm(::Type{T}, dims::Vararg{Integer,N}; kwargs...) where {T,N} =
   zeros_vmm(T, convert(Dims{N}, dims); kwargs...)
 zeros_vmm(dims::Vararg{Integer,N}; kwargs...) where {N} =
@@ -490,7 +523,7 @@ memory_type(::Type{<:CuArray{<:Any,<:Any,M}}) where {M} = @isdefined(M) ? M : An
 is_device(a::CuArray) = memory_type(a) == DeviceMemory || memory_type(a) == VMMDeviceMemory
 is_unified(a::CuArray) = memory_type(a) == UnifiedMemory
 is_host(a::CuArray) = memory_type(a) == HostMemory
-is_compressed(a::CuArray) = a.data[].mem isa VMMDeviceMemory && is_compressed(a.data[].mem)
+is_compressed(a::CuArray) = is_compressed(a.data[].mem)
 
 
 ## derived types
