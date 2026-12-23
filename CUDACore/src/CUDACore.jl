@@ -136,7 +136,6 @@ include("compiler/host_aliased_arg.jl")  # used by generated functions in the ne
 include("compiler/execution.jl")
 include("compiler/aliasing.jl")
 include("compiler/exceptions.jl")
-include("bulk_zero.jl")
 
 # aligned row-padded GPU arrays for automatic CoarsenedIndex vectorization
 include("padded_array.jl")

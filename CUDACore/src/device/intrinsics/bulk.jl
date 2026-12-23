@@ -1,10 +1,10 @@
 # Asynchronous bulk copies between global and shared memory (`UBLKCP`), additions into global
-# memory (`UBLKRED`), L2 prefetches (`UBLKPF`) and zero fills (`UMEMSETS`)
+# memory (`UBLKRED`) and L2 prefetches (`UBLKPF`)
 #
 # These work on contiguous bytes and need no tensor map. Every thread that executes one of them
 # issues it, so call them from one elected thread; see `elect_one_sync`.
 
-export bulk_load!, bulk_store!, bulk_add!, bulk_zero!, bulk_prefetch_l2, bulk_transfer_bytes,
+export bulk_load!, bulk_store!, bulk_add!, bulk_prefetch_l2, bulk_transfer_bytes,
        create_l2_evict_last_policy, tma_wait_group, tma_add_3d!
 
 """
@@ -85,18 +85,6 @@ are summed without a load to the core. The rules for sizes, alignment and comple
                  reinterpret(UInt64, dst), src, bytes)
         return nothing
     end
-end
-
-"""
-    bulk_zero!(dst, bytes)
-
-Set `bytes` bytes of global memory at `dst` to zero. Both must be multiples of 8.
-"""
-@device_function @inline function bulk_zero!(dst::LLVMPtr{<:Any, AS.Global}, bytes::Int64)
-    require_sm_100()
-    @asmcall("st.bulk [\$0], \$1, 0;", "l,l,~{memory}", true, Cvoid, Tuple{UInt64, Int64},
-             reinterpret(UInt64, dst), bytes)
-    return nothing
 end
 
 """

@@ -1212,13 +1212,8 @@ function Base.fill!(A::DenseCuArray{T}, x) where T <: MemsetCompatTypes
   U = memsettype(T)
   y = reinterpret(U, convert(T, x))
   context!(context(A)) do
-    if iszero(y) && memory_type(A) === DeviceMemory &&
-       supports_bulk_zero(device(), UInt64(unmanaged_pointer(A)), sizeof(A))
-      bulk_zero!(A)
-    else
-      GC.@preserve A with_managed_arrays(A) do
-        memset(convert(CuPtr{U}, unmanaged_pointer(A)), y, length(A))
-      end
+    GC.@preserve A with_managed_arrays(A) do
+      memset(convert(CuPtr{U}, unmanaged_pointer(A)), y, length(A))
     end
   end
   A
