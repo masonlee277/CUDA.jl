@@ -82,11 +82,19 @@ levels_of(order::GroupOrder, z) = (first = z * order.layers; first:first+min(ord
     @test levels_of_a_block(CuDim3(8, 32, 100), threads, 132) == 12
     @test levels_of_a_block(CuDim3(4, 16, 100), threads, 132) == 1
     @test levels_of_a_block(CuDim3(24, 96, 4), threads, 132) == 1
+    # 16 arrays of 32-bit numbers in memory of which only so many pages may be in use. Four small levels are on one page
+    limited(blocks, pages; bytes=64) = levels_of_a_block(blocks, threads, 132; bytes_of_cell=bytes, pages)
+    @test limited(CuDim3(24, 96, 100), 256) == 15               # 7 blocks, and none of them has 2 levels only
+    @test limited(CuDim3(24, 96, 100), 160) == 10
+    @test limited(CuDim3(24, 96, 100), 160; bytes=20) == 25
+    @test limited(CuDim3(24, 96, 100), 100) == 1
+    @test limited(CuDim3(12, 48, 200), 256) == levels_of_a_block(CuDim3(12, 48, 200), threads, 132) == 50
+    @test limited(CuDim3(24, 96, 100), 256; bytes=0) == 100     # nobody knows how many arrays there are
 
     try
         launch = (; blocks=(24, 96, 100), threads=(32, 8, 1))
         LEVELS_OF_A_BLOCK[] = 50
-        @test order_blocks(GOES_UP_COLUMNS, launch) == in_columns(CuDim3(24, 96, 100), 50)
+        @test order_blocks(GOES_UP_COLUMNS | 0x40, launch) == in_columns(CuDim3(24, 96, 100), 50)
         LEVELS_OF_A_BLOCK[] = 1
         @test first(order_blocks(GOES_UP_COLUMNS, launch)) == (24, 96, 100)
     finally
