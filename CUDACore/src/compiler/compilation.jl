@@ -22,10 +22,13 @@ end
 const ALIAS_PARTITION_WORDS = 32
 
 # equivalence-class partition for >16 (up to 8*ALIAS_PARTITION_WORDS = 256) array leaves,
-# storing each leaf's 1-based class id in one byte (8 leaves per UInt64 word)
+# storing each leaf's 1-based class id in one byte (8 leaves per UInt64 word). of fewer leaves, too, if
+# some are the same array: bit `j` of `same` says that leaf `j` begins where the first one of its class does
 struct AliasPartition
     words::NTuple{ALIAS_PARTITION_WORDS,UInt64}
+    same::NTuple{ALIAS_PARTITION_WORDS ÷ 8,UInt64}
 end
+AliasPartition(words::NTuple{ALIAS_PARTITION_WORDS,UInt64}) = AliasPartition(words, ntuple(_ -> UInt64(0), Val(ALIAS_PARTITION_WORDS ÷ 8)))
 
 const AliasKey = Union{UInt64,AliasPartition}
 
@@ -106,6 +109,7 @@ const SWITCHES = Ref(zero(UInt))
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
+    ARGUMENT_SAME_POINTERS[] = GPUCompiler.is_enabled("F128")
     return
 end
 
