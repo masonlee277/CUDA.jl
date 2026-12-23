@@ -45,7 +45,7 @@ column of threads) of a band. `nothing` if the whole grid fits, or not even two 
 """
 function band_rows(levels_in_use, blocks::CuDim3, threads::CuDim3, cache)
     # (blocks with several levels have more in use, and nobody has looked at them)
-    (threads.z == 1 && blocks.z > 1) || return nothing
+    (blocks.x > 0 && threads.z == 1 && blocks.z > 1) || return nothing
     bytes_of_row = Int(levels_in_use) * blocks.x * threads.x * threads.y
     rows = min(cache ÷ bytes_of_row, MAX_BLOCKS ÷ blocks.z)
     2 <= rows < blocks.y || return nothing
@@ -95,7 +95,8 @@ end
 
 @inline function order_blocks(levels_in_use::UInt32, kwargs::NamedTuple)
     blocks = CuDim3(get(kwargs, :blocks, 1))
-    if levels_in_use != 0 && CuDim3(get(kwargs, :clustersize, 1)) == CuDim3(1)
+    # (a cooperative launch only has as many blocks as can run at once, and bands can have more)
+    if levels_in_use != 0 && CuDim3(get(kwargs, :clustersize, 1)) == CuDim3(1) && !get(kwargs, :cooperative, false)
         return order_blocks(levels_in_use, blocks, CuDim3(get(kwargs, :threads, 1)))
     end
     return (Int(blocks.x), Int(blocks.y), Int(blocks.z)), IN_ORDER

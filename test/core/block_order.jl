@@ -54,6 +54,8 @@ end
         @test order_blocks(UInt32(0), launch) == in_order
         # the numbers of blocks have to be multiples of those of a cluster
         @test order_blocks(UInt32(72), (; launch..., clustersize=(1, 4, 1))) == in_order
+        @test order_blocks(UInt32(72), (; launch..., cooperative=true)) == in_order
+        @test order_blocks(UInt32(72), (; launch..., blocks=(0, 96, 100))) == ((0, 96, 100), IN_ORDER)      # (the launch says what is wrong)
         @test order_blocks(UInt32(72), (; threads=32)) == ((1, 1, 1), IN_ORDER)
         REUSED_L2[] = 0
         @test order_blocks(UInt32(72), launch) == in_order
