@@ -1,6 +1,6 @@
 using CUDA
 using CUDACore: CUDACore, CuDim3, GOES_UP_COLUMNS, GroupOrder, HostKernel, IN_ORDER, LEVELS_OF_A_BLOCK, REUSED_L2, band_rows,
-                in_bands, in_columns, levels_of_a_block, order_blocks
+                in_bands, in_columns, levels_of_a_block, order_blocks, pages_of_a_level
 
 # where a block computes, as a kernel gets it from a compiler pass
 @inline function place_of_block(order::GroupOrder, y::UInt32, z::UInt32)
@@ -82,14 +82,17 @@ levels_of(order::GroupOrder, z) = (first = z * order.layers; first:first+min(ord
     @test levels_of_a_block(CuDim3(8, 32, 100), threads, 132) == 12
     @test levels_of_a_block(CuDim3(4, 16, 100), threads, 132) == 1
     @test levels_of_a_block(CuDim3(24, 96, 4), threads, 132) == 1
-    # 16 arrays of 32-bit numbers in memory of which only so many pages may be in use. Four small levels are on one page
+    # 16 arrays of 32-bit numbers in memory of which only so many pages may be in use
     limited(blocks, pages; bytes=64) = levels_of_a_block(blocks, threads, 132; bytes_of_cell=bytes, pages)
-    @test limited(CuDim3(24, 96, 100), 256) == 15               # 7 blocks, and none of them has 2 levels only
-    @test limited(CuDim3(24, 96, 100), 160) == 10
-    @test limited(CuDim3(24, 96, 100), 160; bytes=20) == 25
-    @test limited(CuDim3(24, 96, 100), 100) == 1
-    @test limited(CuDim3(12, 48, 200), 256) == levels_of_a_block(CuDim3(12, 48, 200), threads, 132) == 50
-    @test limited(CuDim3(24, 96, 100), 256; bytes=0) == 100     # nobody knows how many arrays there are
+    @test limited(CuDim3(24, 96, 100), 512) == 25               # (28, and then the highest block had 16)
+    @test limited(CuDim3(24, 96, 100), 256) == 13
+    @test limited(CuDim3(24, 96, 100), 512; bytes=20) == 50
+    @test limited(CuDim3(24, 96, 100), 128) == 1
+    @test limited(CuDim3(24, 96, 100), 512; bytes=0) == 100     # nobody knows how many arrays there are
+    # the blocks at work reach a page and a quarter on a large level, and four small levels share one page
+    @test pages_of_a_level(CuDim3(24, 960, 100), threads, 132, 4) ≈ 1 + 22 * 24 * 32 * 8 * 4 / 2^21
+    @test pages_of_a_level(CuDim3(12, 48, 200), threads, 132, 4) ≈ 48 * 12 * 32 * 8 * 4 / 2^21
+    @test limited(CuDim3(12, 48, 200), 512) == levels_of_a_block(CuDim3(12, 48, 200), threads, 132) == 50
 
     try
         launch = (; blocks=(24, 96, 100), threads=(32, 8, 1))
