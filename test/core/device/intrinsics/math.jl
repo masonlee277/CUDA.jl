@@ -244,6 +244,12 @@ using SpecialFunctions
             @test div_out[2] == div_out[4]
             @test div_out[3] == nextfloat(div_out[4])
 
+            # the compiler may move loads over them, and merge equal ones
+            product(x, y) = CUDA.mul_rn(x, y)
+            ir = sprint(io -> CUDA.code_llvm(io, product, Tuple{T, T}; dump_module=true))
+            @test occursin(r"attributes #\d+ = \{ nounwind (memory\(none\)|readnone) \}", ir) ||
+                  occursin("@llvm.nvvm.mul.rn", ir)
+
             # add 1 + 2^-(prec+1) lies strictly between 1.0 and nextfloat(1.0).
             prec = T === Float32 ? 24 : 53
             eps_half = T(2)^-(prec+1)
