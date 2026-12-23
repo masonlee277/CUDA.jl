@@ -68,13 +68,10 @@ const GOES_UP_COLUMNS = 0x80000000
     CUDACore.LEVELS_OF_A_BLOCK[] = levels
 
 How many levels a block computes in kernels that can go up the columns. `1` launches them level by level, and `nothing`,
-the default, takes as many as leave enough blocks for the device. This is read at each launch, and no kernel is compiled
-again.
+the default, takes many, but as few as leave enough blocks for the device. This is read at each launch, and no kernel is
+compiled again.
 """
 const LEVELS_OF_A_BLOCK = Ref{Union{Nothing,Int}}(nothing)
-
-# With fewer levels than this, setting out costs more than what is kept
-const FEWEST_LEVELS = 8
 
 """
     CUDACore.OPEN_PAGES[] = pages
@@ -103,20 +100,26 @@ end
 """
     levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors; bytes_of_cell=0, pages=nothing)
 
-As many levels as leave two rounds of all the 64 warps that a multiprocessor holds: threads that go up a column wait more
-often than those of a single level, so others have to be there. And no more than keep the launch on so many `pages`, as
-each block is at a level of its own.
+How many levels a block goes up. The first level of each block costs most, because it computes what the others take from
+below, but that is little from 16 levels on. And a device whose blocks end one after the other stands partly idle in its
+last round. So a block has more than 16 levels only if that leaves eight rounds of all the 64 warps that a multiprocessor
+holds, and always so few that two rounds are left.
+
+On an H100 with 100 levels of 768x768 cells, blocks of 25 and 50 levels took 97 % of the time of whole columns, those of
+10 levels 99 %, of 4 levels 106 %, and level by level 138 %.
+
+With a limit of `pages`, no more levels than keep the launch on so many, as each block is at a level of its own.
 """
 function levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors; bytes_of_cell=0, pages=nothing)
     levels = Int(blocks.z)
     warps = levels * Int(blocks.x) * blocks.y * cld(Int(threads.x) * threads.y * threads.z, 32)
-    most = min(levels, warps ÷ (2 * 64 * multiprocessors))
+    round = 64 * multiprocessors
+    most = min(levels, warps ÷ 2round, max(16, warps ÷ 8round))
     if pages !== nothing && bytes_of_cell > 0
         most = min(most, floor(Int, pages / pages_of_a_level(blocks, threads, multiprocessors, bytes_of_cell)))
     end
-    most < FEWEST_LEVELS && return 1
     # blocks of the same height, so that the highest ones don't set out for a few levels
-    return cld(levels, cld(levels, most))
+    return cld(levels, cld(levels, max(most, 1)))
 end
 
 function in_columns(blocks::CuDim3, levels::Int)
@@ -134,6 +137,10 @@ end
 end
 
 @noinline function order_blocks(levels_in_use::UInt32, blocks::CuDim3, threads::CuDim3)
+    # (nothing to share out)
+    if blocks.x == 0 || blocks.y == 0 || blocks.z == 0
+        return (Int(blocks.x), Int(blocks.y), Int(blocks.z)), IN_ORDER
+    end
     if levels_in_use & GOES_UP_COLUMNS != 0
         levels = @something LEVELS_OF_A_BLOCK[] levels_of_a_block(
             blocks, threads, attribute(device(), DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
