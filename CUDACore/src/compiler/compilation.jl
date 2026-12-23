@@ -737,7 +737,6 @@ end
               $(join(lines, '\n'))""" _group=:CUDA
 end
 
-# run `ptxas` on PTX code. returns the file with the machine code.
 # A compiler pass can ask for a limit of registers, so that more threads fit. It can't know what `ptxas` then has to
 # spill: with more bytes than this for a thread, it assembles the kernel without the limit.
 const MOST_BYTES_FOR_A_LIMIT = 16
@@ -750,6 +749,7 @@ function without_costly_limit(@nospecialize(job::CompilerJob), asm::String, log:
     return maximum(spilled; init=0) > MOST_BYTES_FOR_A_LIMIT ? replace(asm, r"\.maxnreg\s+\d+" => "") : nothing
 end
 
+# run `ptxas` on PTX code. returns the file with the machine code.
 function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
     # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
     ptx_input = tempname(cleanup=false) * ".ptx"
