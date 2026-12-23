@@ -245,7 +245,8 @@ using SpecialFunctions
             @test div_out[3] == nextfloat(div_out[4])
 
             # the compiler may move loads over them, and merge equal ones
-            ir = sprint(io -> CUDA.code_llvm(io, CUDA.mul_rn, Tuple{T, T}; dump_module=true))
+            product(x, y) = CUDA.mul_rn(x, y)
+            ir = sprint(io -> CUDA.code_llvm(io, product, Tuple{T, T}; dump_module=true))
             @test occursin(r"attributes #\d+ = \{ nounwind (memory\(none\)|readnone) \}", ir) ||
                   occursin("@llvm.nvvm.mul.rn", ir)
 
