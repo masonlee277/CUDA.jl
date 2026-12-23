@@ -59,6 +59,40 @@ in_bands(blocks::CuDim3, rows::Int) =
     ((Int(blocks.x), rows * Int(blocks.z), cld(Int(blocks.y), rows)),
      GroupOrder(cld(Int64(1) << 32, rows), rows, 0, blocks.y))
 
+# What the pass leaves with a kernel whose blocks can compute several levels, one after the other. They keep what the next
+# level needs again, so the more levels a block has, the less is computed twice.
+const GOES_UP_COLUMNS = typemax(UInt32)
+
+"""
+    CUDACore.LEVELS_OF_A_BLOCK[] = levels
+
+How many levels a block computes in kernels that can go up the columns. `1` launches them level by level, and `nothing`,
+the default, takes as many as leave enough blocks for the device. This is read at each launch, and no kernel is compiled
+again.
+"""
+const LEVELS_OF_A_BLOCK = Ref{Union{Nothing,Int}}(nothing)
+
+# With fewer levels than this, setting out costs more than what is kept
+const FEWEST_LEVELS = 8
+
+"""
+    levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors)
+
+As many levels as leave two rounds of all the 64 warps that a multiprocessor holds: threads that go up a column wait more
+often than those of a single level, so others have to be there.
+"""
+function levels_of_a_block(blocks::CuDim3, threads::CuDim3, multiprocessors)
+    levels = Int(blocks.z)
+    warps = levels * Int(blocks.x) * blocks.y * cld(Int(threads.x) * threads.y * threads.z, 32)
+    most = min(levels, warps ÷ (2 * 64 * multiprocessors))
+    return most < FEWEST_LEVELS ? 1 : most
+end
+
+function in_columns(blocks::CuDim3, levels::Int)
+    levels = clamp(levels, 1, Int(blocks.z))
+    return (Int(blocks.x), Int(blocks.y), cld(Int(blocks.z), levels)), GroupOrder(0, 0, levels, blocks.z)
+end
+
 @inline function order_blocks(levels_in_use::UInt32, kwargs::NamedTuple)
     blocks = CuDim3(get(kwargs, :blocks, 1))
     if levels_in_use != 0 && CuDim3(get(kwargs, :clustersize, 1)) == CuDim3(1)
@@ -68,6 +102,11 @@ in_bands(blocks::CuDim3, rows::Int) =
 end
 
 @noinline function order_blocks(levels_in_use::UInt32, blocks::CuDim3, threads::CuDim3)
+    if levels_in_use == GOES_UP_COLUMNS
+        levels = something(LEVELS_OF_A_BLOCK[],
+                           levels_of_a_block(blocks, threads, attribute(device(), DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)))
+        return in_columns(blocks, levels)
+    end
     rows = band_rows(levels_in_use, blocks, threads, reused_l2())
     rows === nothing && return (Int(blocks.x), Int(blocks.y), Int(blocks.z)), IN_ORDER
     return in_bands(blocks, rows)
