@@ -1,4 +1,5 @@
-using CUDACore: CuDim3, GroupOrder, HostKernel, IN_ORDER, REUSED_L2, band_rows, in_bands, order_blocks
+using CUDA
+using CUDACore: CUDACore, CuDim3, GroupOrder, HostKernel, IN_ORDER, REUSED_L2, band_rows, in_bands, order_blocks
 
 # where a block computes, as a kernel gets it from a compiler pass
 @inline function place_of_block(order::GroupOrder, y::UInt32, z::UInt32)

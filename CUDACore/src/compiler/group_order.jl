@@ -12,9 +12,10 @@
 # the size of the L2 cache by compute capability, in MiB: no API tells it
 const L2_SIZES = Dict(v"7.5" => 4, v"8.0" => 40, v"9.0" => 50, v"10.0" => 126)
 
-# The part of it in which a launch finds again what it has read. Measured on an H100: stencils with up
-# to 20 MB of levels in use read each level once, and those with 40 MB read them every time. (Its two
-# halves serve different SMs, and seem to keep a copy each of what both need.)
+# The part of it that the levels in use may take. Measured on an H100: what all SMs read again and again
+# stays up to half of the cache, because each half of the chip keeps a copy, and stencils with 23 MB of
+# levels in use read each of them once, those with 38 MB most of them again. The rest is for what is
+# written, and for levels that are on their way.
 const REUSED_PART_OF_L2 = 0.4
 
 """
