@@ -24,4 +24,12 @@ using CUDA.CUDACore: compress!, is_compressed, supports_generic_compression
     address = pointer(c)
     @test !compress!(c) && pointer(c) == address
     @test Array(part) == values[:, 2:3]
+
+    # and so does one of another device
+    if length(devices()) > 1
+        d = CuArray(values)
+        address = pointer(d)
+        other = first(filter(!=(device()), collect(devices())))
+        @test !device!(() -> compress!(d), other) && pointer(d) == address
+    end
 end

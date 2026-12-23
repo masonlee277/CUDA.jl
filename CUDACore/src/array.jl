@@ -230,14 +230,15 @@ end
 
 Move the contents of `a` to memory that the hardware compresses without loss, and return whether
 `a` is there now. `a` stays where it is if the device doesn't have such memory or refuses it, if
-there is no room for a second array of its size, or if another array shares its memory. The
-address changes, so call this before a graph is captured.
+there is no room for a second array of its size, if another array shares its memory, or if it
+is on another device than the current one. The address changes, so call this before a graph is
+captured.
 """
 function compress!(a::CuArray{T}) where {T}
   is_compressed(a) && return true
   data = a.data
   movable = isbitstype(T) && a.offset == 0 && data[].mem isa DeviceMemory &&
-            data.rc.count[] == 1
+            data[].mem.dev == device() && data.rc.count[] == 1
   (movable && supports_generic_compression()) || return false
   new = try
     zeros_vmm(T, size(a); as_device_memory=true)
