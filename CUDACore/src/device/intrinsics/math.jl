@@ -580,13 +580,19 @@ for rnd in ("rn", "rz", "rm", "rp")
         fname = Symbol(op, :_, rnd)
         if rnd == "rn" && op !== :div && Base.libllvm_version < v"18"
             # LLVM 17 and older fold these into a plain fadd/fmul, which the back-end then
-            # contracts into an fma (llvm/llvm-project#76870)
-            asm_f = "$op.rn.f32 \$0, \$1, \$2;"
-            asm_d = "$op.rn.f64 \$0, \$1, \$2;"
-            @eval @device_function $fname(x::Float32, y::Float32) =
-                @asmcall($asm_f, "=f,f,f", Float32, Tuple{Float32, Float32}, x, y)
-            @eval @device_function $fname(x::Float64, y::Float64) =
-                @asmcall($asm_d, "=d,d,d", Float64, Tuple{Float64, Float64}, x, y)
+            # contracts into an fma (llvm/llvm-project#76870). (`@asmcall` can't say that they only compute, and
+            # then no load may pass them)
+            for (T, type, register, bits) in ((Float32, "float", "f", 32), (Float64, "double", "d", 64))
+                ir = """
+                    define $type @entry($type %x, $type %y) #0 {
+                      %z = call $type asm "$op.rn.f$bits \$0, \$1, \$2;", "=$register,$register,$register"($type %x, $type %y) #1
+                      ret $type %z
+                    }
+                    attributes #0 = { alwaysinline }
+                    attributes #1 = { nounwind readnone }"""
+                @eval @device_function $fname(x::$T, y::$T) =
+                    Base.llvmcall(($ir, "entry"), $T, Tuple{$T, $T}, x, y)
+            end
             continue
         end
         intrinsic_f = "llvm.nvvm.$(op).$(rnd).f"
