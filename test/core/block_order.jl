@@ -1,5 +1,6 @@
 using CUDA
-using CUDACore: CUDACore, CuDim3, GroupOrder, HostKernel, IN_ORDER, REUSED_L2, band_rows, in_bands, order_blocks
+using CUDACore: CUDACore, CuDim3, GOES_UP_COLUMNS, GroupOrder, HostKernel, IN_ORDER, LEVELS_OF_A_BLOCK, REUSED_L2, band_rows,
+                in_bands, in_columns, levels_of_a_block, order_blocks
 
 # where a block computes, as a kernel gets it from a compiler pass
 @inline function place_of_block(order::GroupOrder, y::UInt32, z::UInt32)
@@ -53,11 +54,43 @@ end
         @test order_blocks(UInt32(0), launch) == in_order
         # the numbers of blocks have to be multiples of those of a cluster
         @test order_blocks(UInt32(72), (; launch..., clustersize=(1, 4, 1))) == in_order
+        @test order_blocks(UInt32(72), (; launch..., cooperative=true)) == in_order
+        @test order_blocks(UInt32(72), (; launch..., blocks=(0, 96, 100))) == ((0, 96, 100), IN_ORDER)      # (the launch says what is wrong)
         @test order_blocks(UInt32(72), (; threads=32)) == ((1, 1, 1), IN_ORDER)
         REUSED_L2[] = 0
         @test order_blocks(UInt32(72), launch) == in_order
     finally
         REUSED_L2[] = nothing
+    end
+end
+
+# the levels that a block computes, as a kernel gets them from a compiler pass
+levels_of(order::GroupOrder, z) = (first = z * order.layers; first:first+min(order.layers, order.groups - first)-1)
+
+@testset "blocks that go up the columns" begin
+    for (Z, levels) in ((100, 100), (100, 25), (100, 30), (1, 1), (7, 8), (100, 1))
+        grid, order = in_columns(CuDim3(24, 96, Z), levels)
+        @test grid[1:2] == (24, 96)
+        @test reduce(vcat, levels_of(order, UInt32(z)) for z in 0:grid[3]-1) == 0:Z-1
+    end
+    # a kernel that nobody asks for more keeps to one level
+    @test levels_of(IN_ORDER, UInt32(17)) == 17:17
+
+    # an H100 with 132 multiprocessors holds 8,448 warps
+    threads = CuDim3(32, 8, 1)
+    @test levels_of_a_block(CuDim3(24, 96, 100), threads, 132) == 100
+    @test levels_of_a_block(CuDim3(8, 32, 100), threads, 132) == 12
+    @test levels_of_a_block(CuDim3(4, 16, 100), threads, 132) == 1
+    @test levels_of_a_block(CuDim3(24, 96, 4), threads, 132) == 1
+
+    try
+        launch = (; blocks=(24, 96, 100), threads=(32, 8, 1))
+        LEVELS_OF_A_BLOCK[] = 50
+        @test order_blocks(GOES_UP_COLUMNS, launch) == in_columns(CuDim3(24, 96, 100), 50)
+        LEVELS_OF_A_BLOCK[] = 1
+        @test first(order_blocks(GOES_UP_COLUMNS, launch)) == (24, 96, 100)
+    finally
+        LEVELS_OF_A_BLOCK[] = nothing
     end
 end
 
