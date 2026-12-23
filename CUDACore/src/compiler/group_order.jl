@@ -1,0 +1,80 @@
+# the order in which the blocks of a launch compute the places of its grid
+#
+# A GPU starts blocks in the order x, y, z (as observed; NVIDIA doesn't promise it, so nothing but
+# time may depend on it). A kernel that computes a level from those above and below then needs each
+# level again some levels later. If the L2 cache can't hold that many levels, they are read again from
+# memory. So such a kernel is launched in bands: some rows of blocks with all their levels, then the
+# next rows. That doesn't change what a place computes, only when.
+#
+# A compiler pass finds these kernels, and makes them look up their place in the `GroupOrder` of
+# their launch. It leaves the number of bytes that have to stay in the cache with the module.
+
+# the size of the L2 cache by compute capability, in MiB: no API tells it
+const L2_SIZES = Dict(v"7.5" => 4, v"8.0" => 40, v"9.0" => 50, v"10.0" => 126)
+
+# The part of it in which a launch finds again what it has read. Measured on an H100: stencils with up
+# to 20 MB of levels in use read each level once, and those with 40 MB read them every time. (Its two
+# halves serve different SMs, and seem to keep a copy each of what both need.)
+const REUSED_PART_OF_L2 = 0.4
+
+"""
+    CUDACore.REUSED_L2[] = bytes
+
+How much of the L2 cache the levels that a kernel needs again may take, before it is launched in bands
+of rows. The bands are as large as fits. `0` launches all kernels in order, and `nothing`, the default,
+takes what is known about the device. This is read at each launch, and no kernel is compiled again.
+"""
+const REUSED_L2 = Ref{Union{Nothing,Int}}(nothing)
+
+@noinline function reused_l2()
+    bytes = REUSED_L2[]
+    bytes === nothing || return bytes
+    size = get(L2_SIZES, capability(device()), 0)
+    return floor(Int, REUSED_PART_OF_L2 * size * 2^20)
+end
+
+# the most blocks along y and z
+const MAX_BLOCKS = 65535
+
+"""
+    band_rows(levels_in_use, blocks::CuDim3, threads::CuDim3, cache)
+
+The number of rows of blocks in a band, so that `cache` bytes hold the `levels_in_use` (in bytes per
+column of threads) of a band. `nothing` if the whole grid fits, or not even two rows.
+"""
+function band_rows(levels_in_use, blocks::CuDim3, threads::CuDim3, cache)
+    # (blocks with several levels have more in use, and nobody has looked at them)
+    (threads.z == 1 && blocks.z > 1) || return nothing
+    bytes_of_row = Int(levels_in_use) * blocks.x * threads.x * threads.y
+    rows = min(cache ÷ bytes_of_row, MAX_BLOCKS ÷ blocks.z)
+    2 <= rows < blocks.y || return nothing
+    # bands of the same height, so that the last one lacks less than a row for each of the others
+    return cld(Int(blocks.y), cld(Int(blocks.y), rows))
+end
+
+# The grid that launches `blocks` in bands of so many rows, and the order that gives each place to one
+# of its blocks
+in_bands(blocks::CuDim3, rows::Int) =
+    ((Int(blocks.x), rows * Int(blocks.z), cld(Int(blocks.y), rows)),
+     GroupOrder(cld(Int64(1) << 32, rows), rows, 0, blocks.y))
+
+@inline function order_blocks(levels_in_use::UInt32, kwargs::NamedTuple)
+    blocks = CuDim3(get(kwargs, :blocks, 1))
+    if levels_in_use != 0 && CuDim3(get(kwargs, :clustersize, 1)) == CuDim3(1)
+        return order_blocks(levels_in_use, blocks, CuDim3(get(kwargs, :threads, 1)))
+    end
+    return (Int(blocks.x), Int(blocks.y), Int(blocks.z)), IN_ORDER
+end
+
+@noinline function order_blocks(levels_in_use::UInt32, blocks::CuDim3, threads::CuDim3)
+    rows = band_rows(levels_in_use, blocks, threads, reused_l2())
+    rows === nothing && return (Int(blocks.x), Int(blocks.y), Int(blocks.z)), IN_ORDER
+    return in_bands(blocks, rows)
+end
+
+# what the compiler pass has left in the module
+function levels_in_use(mod::LLVM.Module)
+    haskey(mod.metadata, "launch.levels_in_use") || return UInt32(0)
+    node = only(mod.metadata["launch.levels_in_use"].operands)
+    return convert(UInt32, LLVM.Value(only(node.operands)))
+end

@@ -353,13 +353,15 @@ mutable struct CUDACompilerResults
     exception_sites::Vector{GPUCompiler.ExceptionSite}
     # which arguments the kernel takes as a pointer to a copy in device memory
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
+    # what a launch needs to know to order the blocks, see `order_blocks`
+    levels_in_use::UInt32
 
     # session-local kernel handles and their state, linear-scanned by context; usually holds
     # a single entry
     kernels::Vector{Tuple{CuContext,CuFunction,KernelState}}
 
     CUDACompilerResults() = new(nothing, nothing, GPUCompiler.Relocations(),
-                                GPUCompiler.ExceptionSite[], nothing,
+                                GPUCompiler.ExceptionSite[], nothing, 0,
                                 Tuple{CuContext,CuFunction,KernelState}[])
 end
 
@@ -628,13 +630,15 @@ device_compatible_layout(@nospecialize(T)) =
 function compile(@nospecialize(job::CompilerJob))
     ptx = emit_ptx(job)
     image = assemble(job, ptx.asm, ptx.needs_cudadevrt)
-    return (; image, ptx.entry, ptx.relocations, ptx.exception_sites, ptx.param_spill)
+    return (; image, ptx.entry, ptx.relocations, ptx.exception_sites, ptx.param_spill,
+              ptx.levels_in_use)
 end
 
 const PTXResult = @NamedTuple{asm::String, entry::String,
                               relocations::GPUCompiler.Relocations,
                               exception_sites::Vector{GPUCompiler.ExceptionSite},
                               param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan},
+                              levels_in_use::UInt32,
                               needs_cudadevrt::Bool}
 
 # functions that `ptxas` provides, so that they don't have to be linked
@@ -678,7 +682,7 @@ function emit_ptx(@nospecialize(job::CompilerJob))
         end
 
         PTXResult((asm, meta.entry.name, relocs, meta.exception_sites,
-                   meta.param_spill, needs_cudadevrt))
+                   meta.param_spill, levels_in_use(ir), needs_cudadevrt))
     end
     try
         # (calls in another world aren't inferred)
@@ -1006,6 +1010,7 @@ end
         plan = ptx.param_spill
         res.param_spill = plan === nothing || isempty(plan.spilled) ? nothing : plan
         res.param_spill === nothing || log_param_spill(job, res.param_spill)
+        res.levels_in_use = ptx.levels_in_use
         res.image = image
         cache === nothing || cache.store(job, res)
         return res

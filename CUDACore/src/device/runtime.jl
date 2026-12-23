@@ -121,13 +121,31 @@ end
 
 ## kernel state
 
+# In which order the blocks of a grid compute its places. The block at the zero-based position
+# `(x, y, z)` takes the place `(x, y + (z - level) * rows, level + z * layers)` of the grid that was
+# asked for, where `level = y * reciprocal >> 32`. Only kernels in which a compiler pass has replaced
+# the position by this place look at it, see `order_blocks`.
+struct GroupOrder
+    reciprocal::UInt32
+    rows::UInt32
+    layers::UInt32
+    # how many there are along y. A block with a place behind them returns at once
+    groups::UInt32
+end
+
+# each block computes its own position
+const IN_ORDER = GroupOrder(0, 0, 1, typemax(UInt32))
+
 struct KernelState
     exception_info::ExceptionInfo
     # the table of throw sites that the kernel reports exceptions with, see
     # `create_exceptions!`
     exception_sites::UInt32
     random_seed::UInt32
+    group_order::GroupOrder
 end
+KernelState(exception_info, exception_sites, random_seed) =
+    KernelState(exception_info, exception_sites, random_seed, IN_ORDER)
 
 @inline @generated kernel_state() = GPUCompiler.kernel_state_value(KernelState)
 
