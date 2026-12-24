@@ -972,10 +972,13 @@ struct HostKernel{F,TT} <: AbstractKernel{F,TT}
     compiled_tt::Type
     # what a launch needs to know to order the blocks, see `order_blocks`
     levels_in_use::UInt32
+    # what it does to its arrays, see `leave_out_edges!`
+    accesses::ArgumentAccesses
 end
 HostKernel{F,TT}(f, fun::CuFunction, state::KernelState,
                  param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}=nothing) where {F,TT} =
-    HostKernel{F,TT}(f, fun, state, param_spill, UInt64(0), UInt64(0), ArgumentBounds(), NamedTuple(), TT, 0)
+    HostKernel{F,TT}(f, fun, state, param_spill, UInt64(0), UInt64(0), ArgumentBounds(), NamedTuple(), TT, 0,
+                      "nobody has looked at its code")
 
 @doc (@doc AbstractKernel) HostKernel
 
@@ -1015,6 +1018,8 @@ end
             kernel = respecialize(kernel, key, smask, bounds, get(kwargs, :threads, 1))
         end
     end
+    # (as part of the submission, and with the kernel that is really launched)
+    capture_scopes[] == 0 || record_launch!(current_capture_scope(), kernel, arguments)
     launch_converted(kernel, arguments; kwargs...)
 end
 
@@ -1053,7 +1058,8 @@ end
     ctt = kernel.compiled_tt
     linked = respecialize_linked(F, ctt, kernel.fun, kernel.kwargs, key, smask, bounds, threads)
     return HostKernel{F,TT}(kernel.f, linked.fun, linked.state, linked.param_spill,
-                            key, smask, bounds, linked.kwargs, ctt, linked.levels_in_use)
+                            key, smask, bounds, linked.kwargs, ctt, linked.levels_in_use,
+                            linked.accesses)
 end
 
 @noinline function respecialize_linked(::Type{F}, @nospecialize(compiled_tt::Type), fun::CuFunction,
@@ -1213,7 +1219,7 @@ function cufunction_as(f::F, @nospecialize(compiled_tt::Type), tt::TT; kwargs...
     bounds = get(kw, :argument_bounds, ArgumentBounds())
     return HostKernel{F,tt}(f, linked.fun, linked.state, linked.param_spill,
                             key, smask, bounds, linked.kwargs, compiled_tt,
-                            linked.levels_in_use)
+                            linked.levels_in_use, linked.accesses)
 end
 
 # a kernel loaded in a context, as `cufunction` caches it. `kwargs` (without `:alias_key`)
@@ -1226,6 +1232,7 @@ struct LinkedKernel
     # max threads per block for respecialization checks, or `typemax(Int)` when `maxthreads` was given
     respecialize_maxthreads::Int
     levels_in_use::UInt32
+    accesses::ArgumentAccesses
 end
 
 respecialize_maxthreads(fun::CuFunction, kw::NamedTuple) = haskey(kw, :maxthreads) ? typemax(Int) : max_threads_per_block(fun)
@@ -1270,7 +1277,7 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
             cached_ctx === ctx &&
                 return LinkedKernel(fun, state, res.param_spill, respecialize_kw,
                                     respecialize_maxthreads(fun, respecialize_kw),
-                                    res.levels_in_use)
+                                    res.levels_in_use, res.accesses)
         end
         fun = link_kernel(res.image::Vector{UInt8}, res.entry::String, res.relocations)
         record_link!()
@@ -1283,7 +1290,8 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
             push!(res.kernels, (ctx, fun, state))
         end
         return LinkedKernel(fun, state, res.param_spill, respecialize_kw,
-                            respecialize_maxthreads(fun, respecialize_kw), res.levels_in_use)
+                            respecialize_maxthreads(fun, respecialize_kw), res.levels_in_use,
+                            res.accesses)
     end
 end
 

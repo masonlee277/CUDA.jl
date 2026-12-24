@@ -196,9 +196,14 @@ mutable struct CuGraph
     # whether CUDA.jl destroys the graph (see `unsafe_wrap`)
     const owned::Bool
 
+    # the edges between its operations, by their number, if some were left out, and what is
+    # known about that (see `leave_out_edges!`)
+    edges::Union{Nothing,Vector{Tuple{Int,Int}}}
+    report::Any
+
     global function Base.unsafe_wrap(::Type{CuGraph}, handle::CUgraph; ctx::CuContext,
                                      own::Bool=false)
-        obj = new(handle, ctx, Base.IdSet{Managed}(), ReentrantLock(), own)
+        obj = new(handle, ctx, Base.IdSet{Managed}(), ReentrantLock(), own, nothing, nothing)
         own && resource_finalizer(obj)
         return obj
     end
@@ -452,13 +457,13 @@ end
 # operations depending on the captured ones should depend on.
 function capture_stream(f, graph::Union{Nothing,CuGraph}, deps::Vector{CUgraphNode};
                         mode::CUstreamCaptureMode, throw_error::Bool,
-                        stream::Union{Nothing,CuStream}=nothing)
+                        stream::Union{Nothing,CuStream}=nothing, needed_edges::Bool=false)
     ctx = context()
     if stream === nothing
         prio = Cint(priority())
         stream = checkout_capture_stream(ctx, prio)
         try
-            capture_on(f, stream, ctx, graph, deps; mode, throw_error)
+            capture_on(f, stream, ctx, graph, deps; mode, throw_error, needed_edges)
         finally
             release_capture_stream(stream, prio)
         end
@@ -475,7 +480,7 @@ function capture_stream(f, graph::Union{Nothing,CuGraph}, deps::Vector{CUgraphNo
                 cuEventRecord(event, stream)
                 order.capture_event = event
             end
-            capture_on(f, stream, ctx, graph, deps; mode, throw_error)
+            capture_on(f, stream, ctx, graph, deps; mode, throw_error, needed_edges)
         finally
             @lock order.lock order.capture_event = nothing
             @lock capture_streams_lock delete!(busy_capture_streams, stream)
@@ -503,11 +508,12 @@ function reserve_capture_stream(stream::CuStream, ctx::CuContext)
 end
 
 function capture_on(f, stream::CuStream, ctx::CuContext, graph::Union{Nothing,CuGraph},
-                    deps::Vector{CUgraphNode}; mode::CUstreamCaptureMode, throw_error::Bool)
+                    deps::Vector{CUgraphNode}; mode::CUstreamCaptureMode, throw_error::Bool,
+                    needed_edges::Bool=false)
     capture = CaptureState(stream)
     handle = Ref{CUgraph}(C_NULL)
     # tasks spawned by `f` take part in the capture (see `CaptureScope`)
-    scope = CaptureScope(stream, ctx)
+    scope = CaptureScope(stream, ctx; record_launches=needed_edges)
 
     # captures in the stricter modes have to be ended on the thread they were started on,
     # and only protect that thread. relaxed captures can migrate between threads, as tasks
@@ -565,6 +571,7 @@ function capture_on(f, stream::CuStream, ctx::CuContext, graph::Union{Nothing,Cu
                 graph = unsafe_wrap(CuGraph, handle[]; ctx, own=true)
             end
             adopt!(graph, capture)
+            needed_edges && leave_out_edges!(graph, scope.launches)
             return graph, frontier
         finally
             Base.@atomic :release scope.state = SCOPE_CLOSED
@@ -690,17 +697,24 @@ debug a library that doesn't support capture, use `mode=STREAM_CAPTURE_MODE_THRE
 (which checks the capturing thread, and keeps the task on that thread), or
 `mode=STREAM_CAPTURE_MODE_GLOBAL` (which also checks other threads).
 
+With `needed_edges=true`, operations only wait for earlier ones if they use the same memory, and
+one of both writes it. The others may run at the same time. What an operation uses is known for
+kernels that `@cuda` compiles and launches with arrays, for copies and fills; all else waits for every
+operation before it. The graph can't be extended with [`capture!`](@ref) or updated with
+[`update!`](@ref) then, as that could change which operations have to wait.
+
 See also: [`instantiate`](@ref), [`capture!`](@ref).
 """
 function capture(f::Function; stream::Union{Nothing,CuStream}=nothing,
                  mode::CUstreamCaptureMode=STREAM_CAPTURE_MODE_RELAXED,
-                 flags::Union{Nothing,CUstreamCaptureMode}=nothing, throw_error::Bool=true)
+                 flags::Union{Nothing,CUstreamCaptureMode}=nothing, throw_error::Bool=true,
+                 needed_edges::Bool=false)
     if flags !== nothing
         Base.depwarn("The `flags` keyword argument to `capture` has been renamed to `mode`.",
                      :capture)
         mode = flags
     end
-    graph, _ = capture_stream(f, nothing, CUgraphNode[]; mode, throw_error, stream)
+    graph, _ = capture_stream(f, nothing, CUgraphNode[]; mode, throw_error, stream, needed_edges)
     return graph
 end
 
@@ -739,6 +753,8 @@ function capture!(f::Function, graph::CuGraph; after::AbstractVector{CuGraphNode
         throw(ArgumentError("Cannot capture into a graph that CUDA.jl doesn't own, as it couldn't keep the memory used by the captured operations alive"))
     driver_version() >= v"12.3" ||
         error("Capturing into an existing graph requires CUDA 12.3 or higher")
+    graph.edges === nothing ||
+        throw(ArgumentError("Cannot capture into a graph that was captured with `needed_edges=true`"))
     all(node -> node.graph === graph, after) ||
         throw(ArgumentError("Dependencies need to be nodes of the same graph"))
     deps = CUgraphNode[node.handle for node in after]
@@ -783,6 +799,9 @@ mutable struct CuGraphExec
     # the stream the graph was last launched on, and the generation of that stream
     stream::Union{Nothing,CuStream}
     generation::Int
+
+    # the edges of the graph, if some were left out (see `leave_out_edges!`)
+    const edges::Union{Nothing,Vector{Tuple{Int,Int}}}
 end
 
 Base.unsafe_convert(::Type{CUgraphExec}, exec::CuGraphExec) = exec.handle
@@ -844,7 +863,7 @@ function instantiate_locked(graph::CuGraph, flags)
     memory = lease_memory(graph)
     exec = CuGraphExec(handle_ref[], graph.ctx, ReentrantLock(), WeakRef(graph), memory,
                        Dict{CUgraphNode,Vector{Managed}}(), locking_order(memory),
-                       allocations, nothing, 0)
+                       allocations, nothing, 0, graph.edges)
     resource_finalizer(exec)
     return exec
 end
@@ -964,6 +983,11 @@ Returns whether the update succeeded. Unless `throw_error` is false, an error is
 the update failed.
 """
 function update(exec::CuGraphExec, graph::CuGraph; throw_error::Bool=true)
+    if exec.edges != graph.edges
+        # (the driver only promises to notice other edges in some cases)
+        throw_error && error("Could not update the executable graph: other operations have to wait for each other")
+        return false
+    end
     old_memory, old_node_memory, old_allocations = @lock exec.lock begin
         @lock graph.lock begin
             # prepare the new state of the executable graph, which uses the memory of the
@@ -1048,6 +1072,8 @@ Only kernel launches, memory copies and memory sets can be updated this way.
 function update!(f::Function, exec::CuGraphExec, node::CuGraphNode)
     exec.graph.value === node.graph ||
         throw(ArgumentError("Can only update nodes of the graph the executable graph was instantiated from"))
+    exec.edges === nothing ||
+        throw(ArgumentError("Cannot update nodes of a graph that was captured with `needed_edges=true`"))
     graph = context!(() -> capture(f), exec.ctx)
     new_nodes = nodes(graph)
     length(new_nodes) == 1 ||

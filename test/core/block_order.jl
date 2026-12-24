@@ -1,6 +1,6 @@
 using CUDA, GPUCompiler
 using CUDACore: CUDACore, CuDim3, GOES_UP_COLUMNS, GroupOrder, HostKernel, IN_ORDER, LEVELS_OF_A_BLOCK, OPEN_PAGES, REUSED_L2, band_rows,
-                in_bands, in_columns, levels_of_a_block, order_blocks, pages_of_a_level, with_next_limit
+                in_bands, in_columns, levels_of_a_block, order_blocks, pages_of_a_level, spills_little, with_next_limit
 
 # where a block computes, as a kernel gets it from a compiler pass
 @inline function place_of_block(order::GroupOrder, y::UInt32, z::UInt32)
@@ -151,13 +151,50 @@ end
                                                      CUDACore._compiler_config(nothing; arch=CUDACore.SMVersion("90"), options...))
     code = ".visible .entry f(\n\t.param .u64 a\n)\n.maxnreg 64\n{\n\tret;\n}"
     log(bytes) = "ptxas info    : Function properties for f\n    $bytes bytes stack frame, $bytes bytes spill stores, $bytes bytes spill loads\n"
-    @test with_next_limit(job_with(), code, log(0)) === nothing
-    @test with_next_limit(job_with(), code, log(24)) === nothing
+    # machine code of a kernel with a loop: instructions that move numbers to and from the stack in the loop and behind it, and others
+    line(n, text) = "        /*$(string(n; base=16, pad=4))*/                   $text ;\n"
+    function machine_code(others; in_loop=0, behind=0, section="\t.section\t.text.f,\"ax\",@progbits\n")
+        moves(n) = [isodd(k) ? "@P0 STL.64 [R1+0x8], R4" : "LDL R7, [R1]" for k in 1:n]
+        texts = [moves(in_loop); "@!P0 BRA `(.L_x_0)"; moves(behind); "BRA `(.L_x_1)"; ".L_x_1:"; fill("FADD R4, R4, R7", others - 2)]
+        return section * ".L_x_0:\n" * join(startswith(t, ".L") ? t * "\n" : line(16n, t) for (n, t) in enumerate(texts))
+    end
+    @test spills_little(machine_code(9900; behind=100)) && !spills_little(machine_code(9899; behind=100))
+    @test !spills_little(machine_code(9900; in_loop=1))
+    # another function, or another kernel
+    @test !spills_little(machine_code(9900; behind=1) * machine_code(10))
+
+    small() = machine_code(500; behind=10)
+    next(job, code, bytes; of=small) = with_next_limit(job, code, log(bytes), of)
+    @test next(job_with(), code, 0) === nothing
+    @test next(job_with(), code, 24; of=() -> error("24 bytes are little in any kernel")) === nothing
     # the next limit, and none after the last
     limited(n) = replace(code, ".maxnreg 64" => ".maxnreg $n")
-    @test [with_next_limit(job_with(), limited(n), log(28)) for n in (48, 64, 80, 88, 96)] == [limited(n) for n in (80, 80, 96, 96, 128)]
-    @test with_next_limit(job_with(), limited(128), log(28)) == replace(code, ".maxnreg 64" => "")
+    @test [next(job_with(), limited(n), 28) for n in (48, 64, 80, 88, 96)] == [limited(n) for n in (80, 80, 96, 96, 128)]
+    @test next(job_with(), limited(128), 28) == replace(code, ".maxnreg 64" => "")
+    @test next(job_with(), code, 188; of=() -> machine_code(9900; behind=94)) === nothing
+    @test next(job_with(), code, 188; of=() -> nothing) == limited(80)      # (no disassembler)
     # not one that the launch asked for, and nothing to take back without one
-    @test with_next_limit(job_with(maxregs=64), code, log(28)) === nothing
-    @test with_next_limit(job_with(), replace(code, ".maxnreg 64" => ""), log(28)) === nothing
+    @test next(job_with(maxregs=64), code, 28) === nothing
+    @test next(job_with(), replace(code, ".maxnreg 64" => ""), 28) === nothing
+
+    # what `ptxas` and `nvdisasm` make of a kernel that loads 60 values before a memory barrier and uses them
+    # behind it, so with few registers they go to the stack. It does that in a loop or not
+    function spilling(loop::Bool, others::Int)
+        loads = join("ld.global.f32 %f$n, [%rd1+$(4n)];\n" for n in 1:60)
+        sums = join("add.f32 %f0, %f0, %f$n;\nmul.f32 %f0, %f0, %f0;\n" for n in 1:60)
+        rest = join("mul.f32 %f0, %f0, %f0;\nadd.f32 %f0, %f0, 0f3F800000;\n" for _ in 1:others)
+        return """.version 8.0\n.target sm_90\n.address_size 64\n.visible .entry f(.param .u64 a)\n.maxnreg 32\n{
+            .reg .f32 %f<61>;\n.reg .b64 %rd<2>;\n.reg .b32 %r<2>;\n.reg .pred %p;
+            ld.param.u64 %rd1, [a];\nmov.u32 %r1, 0;\nmov.f32 %f0, 0f00000000;\nagain:
+            $loads membar.gl;\n$sums st.global.f32 [%rd1], %f0;\nadd.u32 %r1, %r1, 1;\nsetp.lt.u32 %p, %r1, 100;
+            $(loop ? "@%p bra again;" : "")\n$rest st.global.f32 [%rd1+4], %f0;\nret;\n}"""
+    end
+    if CUDACore.has_disassembler()
+        for (loop, others, little) in ((false, 14000, true), (false, 6000, false), (true, 14000, false))
+            file, _ = CUDACore.run_ptxas(job_with(maxregs=32), spilling(loop, others), String[])
+            machine = CUDACore.disassembled(file)
+            @test occursin("STL", machine) && spills_little(machine) == little
+            rm(file)
+        end
+    end
 end
