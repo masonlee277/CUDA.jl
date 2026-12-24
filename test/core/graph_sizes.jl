@@ -64,6 +64,19 @@ const LENGTHS = (7, 50, 0, 21, 4, 5, 50, 1)      # shorter and longer ones, none
         end
     end
 
+    # Nobody but the executable graph holds on to the graph, whose node the small kernel changes
+    exec = instantiate(capture(s))
+    launch(exec)
+    for _ in 1:2
+        GC.gc(true); CUDA.reclaim()
+    end
+    others = [CUDA.fill(Int32(n), 1000n) for n in 1:20]
+    @test exec.graph.value !== nothing
+    for length in LENGTHS
+        @test replay!(() -> launch(exec), s, length) == (right(s, length), max(1, cld(length, per_block)))
+    end
+    @test all(all(==(n), Array(a)) for (n, a) in enumerate(others))
+
     # The fault: a block too few. With five entries for a block that visits four, 21 entries get five blocks, not six
     short = instantiate(capture(() -> s(; visited_by_block = per_block + 1)))
     visited, blocks = replay!(() -> launch(short), s, 21)
