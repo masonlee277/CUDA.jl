@@ -1,6 +1,6 @@
 using CUDA, GPUCompiler
 using CUDACore: CUDACore, CuDim3, GOES_UP_COLUMNS, GroupOrder, HostKernel, IN_ORDER, LEVELS_OF_A_BLOCK, OPEN_PAGES, REUSED_L2, band_rows,
-                in_bands, in_columns, levels_of_a_block, order_blocks, instructions_of, pages_of_a_level, with_next_limit
+                in_bands, in_columns, levels_of_a_block, order_blocks, pages_of_a_level, spills_little, with_next_limit
 
 # where a block computes, as a kernel gets it from a compiler pass
 @inline function place_of_block(order::GroupOrder, y::UInt32, z::UInt32)
@@ -151,36 +151,50 @@ end
                                                      CUDACore._compiler_config(nothing; arch=CUDACore.SMVersion("90"), options...))
     code = ".visible .entry f(\n\t.param .u64 a\n)\n.maxnreg 64\n{\n\tret;\n}"
     log(bytes) = "ptxas info    : Function properties for f\n    $bytes bytes stack frame, $bytes bytes spill stores, $bytes bytes spill loads\n"
-    # as little of a cubin as `instructions_of` reads: names of three sections, one of them with code, and one that is almost called so
-    function cubin(instructions)
-        names = "\0.text.f\0.shstrtab\0.nv.text.g\0"; bytes = zeros(UInt8, 64 + length(names) + 3 * 64); at = 64 + length(names)
-        put(x, at) = (bytes[at+1:at+sizeof(x)] .= reinterpret(UInt8, [htol(x)]))
-        bytes[65:at] .= codeunits(names); put(UInt64(at), 0x28); put(UInt16(64), 0x3a); put(UInt16(3), 0x3c); put(UInt16(1), 0x3e)
-        for (n, (name, offset, size)) in enumerate(((1, 0, 16 * instructions), (9, 64, length(names)), (19, 0, 16 * 5000)))
-            put(UInt32(name), at + 64 * (n - 1)); put(UInt64(offset), at + 64 * (n - 1) + 0x18); put(UInt64(size), at + 64 * (n - 1) + 0x20)
-        end
-        return bytes
+    # machine code of a kernel with a loop: instructions that move numbers to and from the stack in the loop and behind it, and others
+    line(n, text) = "        /*$(string(n; base=16, pad=4))*/                   $text ;\n"
+    function machine_code(others; in_loop=0, behind=0, section="\t.section\t.text.f,\"ax\",@progbits\n")
+        moves(n) = [isodd(k) ? "@P0 STL.64 [R1+0x8], R4" : "LDL R7, [R1]" for k in 1:n]
+        texts = [moves(in_loop); "@!P0 BRA `(.L_x_0)"; moves(behind); "BRA `(.L_x_1)"; ".L_x_1:"; fill("FADD R4, R4, R7", others - 2)]
+        return section * ".L_x_0:\n" * join(startswith(t, ".L") ? t * "\n" : line(16n, t) for (n, t) in enumerate(texts))
     end
-    @test instructions_of(cubin(0)) == 0 && instructions_of(cubin(1234)) == 1234
-    small() = cubin(500)
-    next(job, code, bytes; of=small) = with_next_limit(job, code, log(bytes), of)
+    @test spills_little(machine_code(9900; behind=100)) && !spills_little(machine_code(9899; behind=100))
+    @test !spills_little(machine_code(9900; in_loop=1))
+    # another function, or another kernel
+    @test !spills_little(machine_code(9900; behind=1) * machine_code(10))
 
+    small() = machine_code(500; behind=10)
+    next(job, code, bytes; of=small) = with_next_limit(job, code, log(bytes), of)
     @test next(job_with(), code, 0) === nothing
     @test next(job_with(), code, 16; of=() -> error("16 bytes are little in any kernel")) === nothing
     # the next limit, and none after the last
     limited(n) = replace(code, ".maxnreg 64" => ".maxnreg $n")
     @test [next(job_with(), limited(n), 24) for n in (48, 64, 80, 88, 96)] == [limited(n) for n in (80, 80, 96, 96, 128)]
     @test next(job_with(), limited(128), 24) == replace(code, ".maxnreg 64" => "")
-    # 188 bytes are 47 numbers, which take 94 instructions: 1 % of 9,400
-    @test next(job_with(), code, 188; of=() -> cubin(9400)) === nothing
-    @test next(job_with(), code, 188; of=() -> cubin(9399)) == limited(80)
+    @test next(job_with(), code, 188; of=() -> machine_code(9900; behind=94)) === nothing
+    @test next(job_with(), code, 188; of=() -> nothing) == limited(80)      # (no disassembler)
     # not one that the launch asked for, and nothing to take back without one
     @test next(job_with(maxregs=64), code, 24) === nothing
     @test next(job_with(), replace(code, ".maxnreg 64" => ""), 24) === nothing
 
-    # a real cubin
-    job = job_with(); ptx = replace(code, ".visible" => ".version 8.0\n.target sm_90\n.address_size 64\n.visible", ".maxnreg 64\n" => "")
-    file = CUDACore.run_ptxas(job, ptx, String[])
-    @test 0 < instructions_of(read(file)) < 100
-    rm(file)
+    # what `ptxas` and `nvdisasm` make of a kernel that loads 60 values before a memory barrier and uses them
+    # behind it, so with few registers they go to the stack. It does that in a loop or not
+    function spilling(loop::Bool, others::Int)
+        loads = join("ld.global.f32 %f$n, [%rd1+$(4n)];\n" for n in 1:60)
+        sums = join("add.f32 %f0, %f0, %f$n;\nmul.f32 %f0, %f0, %f0;\n" for n in 1:60)
+        rest = join("mul.f32 %f0, %f0, %f0;\nadd.f32 %f0, %f0, 0f3F800000;\n" for _ in 1:others)
+        return """.version 8.0\n.target sm_90\n.address_size 64\n.visible .entry f(.param .u64 a)\n.maxnreg 32\n{
+            .reg .f32 %f<61>;\n.reg .b64 %rd<2>;\n.reg .b32 %r<2>;\n.reg .pred %p;
+            ld.param.u64 %rd1, [a];\nmov.u32 %r1, 0;\nmov.f32 %f0, 0f00000000;\nagain:
+            $loads membar.gl;\n$sums st.global.f32 [%rd1], %f0;\nadd.u32 %r1, %r1, 1;\nsetp.lt.u32 %p, %r1, 100;
+            $(loop ? "@%p bra again;" : "")\n$rest st.global.f32 [%rd1+4], %f0;\nret;\n}"""
+    end
+    if CUDACore.has_disassembler()
+        for (loop, others, little) in ((false, 14000, true), (false, 6000, false), (true, 14000, false))
+            file = CUDACore.run_ptxas(job_with(maxregs=32), spilling(loop, others), String[])
+            machine = CUDACore.disassembled(file)
+            @test occursin("STL", machine) && spills_little(machine) == little
+            rm(file)
+        end
+    end
 end
