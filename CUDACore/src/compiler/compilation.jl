@@ -750,7 +750,8 @@ end
 # spill: with more bytes than this for a thread, the kernel gets the next one of these limits, and none after the last.
 # (Each of them is a step at which one more or one fewer group of 256 threads fits. Without a limit, `ptxas` takes registers
 # that it doesn't need: a kernel with 157 had nothing to spill with 112.)
-const MOST_BYTES_FOR_A_LIMIT = 16
+# (In a storm of 45 kernels the limits that stand spill 0 to 20 bytes, and those that don't 48 and more.)
+const MOST_BYTES_FOR_A_LIMIT = 24
 const NEXT_LIMITS = (80, 96, 128)
 
 # The PTX code with the next limit of registers, if the one that a pass asked for spills. `nothing` if it can stay
