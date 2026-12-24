@@ -739,8 +739,9 @@ end
 
 # A compiler pass can ask for a limit of registers, so that more threads fit. It can't know what `ptxas` then has to
 # spill: with more bytes than this for a thread, the kernel gets the next one of these limits, and none after the last.
-# (Each of them is a step at which one more or one fewer group of 256 threads fits. Without a limit, `ptxas` takes registers
-# that it doesn't need: a kernel with 157 had nothing to spill with 112.)
+# (With 80 registers three groups of 256 threads fit, with 128 two. 96 is a step for groups of 128 threads: five in place of
+# four. Without a limit, `ptxas` takes registers that it doesn't need: a kernel with 157 had nothing to spill with 112. In the
+# worst case a kernel is assembled five times.)
 const MOST_BYTES_FOR_A_LIMIT = 16
 const NEXT_LIMITS = (80, 96, 128)
 
