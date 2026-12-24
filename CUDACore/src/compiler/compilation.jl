@@ -738,23 +738,51 @@ end
 end
 
 # A compiler pass can ask for a limit of registers, so that more threads fit. It can't know what `ptxas` then has to
-# spill: with more bytes than this for a thread, the kernel gets the next one of these limits, and none after the last.
+# spill. If that isn't little, the kernel gets the next one of these limits, and none after the last. It is little if a
+# thread spills at most so many bytes, or if storing and loading them again is at most this part of the instructions, none in a loop.
 # (Each of them is a step at which one more or one fewer group of 256 threads fits. Without a limit, `ptxas` takes registers
 # that it doesn't need: a kernel with 157 had nothing to spill with 112.)
 # (In a storm of 45 kernels the limits that stand spill 0 to 20 bytes, and those that don't 48 and more.)
-const MOST_BYTES_FOR_A_LIMIT = 24
+const FEW_BYTES_FOR_A_LIMIT = 24
+const SMALL_PART_OF_A_KERNEL = 0.01
 const NEXT_LIMITS = (80, 96, 128)
 
-# The PTX code with the next limit of registers, if the one that a pass asked for spills. `nothing` if it can stay
-function with_next_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString)
+function spills_little(code::AbstractString)
+    # (with other functions or kernels beside it, nobody knows here what a loop calls)
+    count(r"^\s*\.section\s+\.text\."m, code) == 1 || return false
+    instructions = spills = 0
+    spills_before = Dict{SubString{String},Int}()       # each label
+    for line in eachsplit(code, '\n')
+        label = match(r"^\s*(\.L_x_\d+):", line)
+        label === nothing || (spills_before[label[1]] = spills)
+        instruction = match(r"^\s*/\*[0-9a-f]{4,}\*/\s+(?:@!?U?P\w+\s+)?(.*?)\s*;", line)
+        instruction === nothing && continue
+        instructions += 1
+        spills += startswith(instruction[1], r"(?:STL|LDL)\b")
+        jump = match(r"^BRA\b.*\((\.L_x_\d+)\)", instruction[1])
+        jump === nothing || get(spills_before, jump[1], spills) == spills || return false
+    end
+    return spills <= SMALL_PART_OF_A_KERNEL * instructions
+end
+
+# The PTX code with the next limit of registers, if the one that a pass asked for spills too much. `nothing` if it can
+# stay. `machine_code()` is what `ptxas` has made of it, or `nothing` if there is no disassembler.
+function with_next_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString, machine_code)
     job.config.target.maxregs === nothing || return nothing     # (the launch asked for it)
     limit = match(r"\.maxnreg\s+(\d+)", asm)
     limit === nothing && return nothing
-    spilled = [parse(Int, m[1]) for m in eachmatch(r"(\d+) bytes spill (?:stores|loads)", log)]
-    maximum(spilled; init=0) > MOST_BYTES_FOR_A_LIMIT || return nothing
+    spilled = maximum(parse(Int, m[1]) for m in eachmatch(r"(\d+) bytes spill (?:stores|loads)", log); init=0)
+    spilled <= FEW_BYTES_FOR_A_LIMIT && return nothing
+    code = machine_code()
+    code !== nothing && spills_little(code) && return nothing
     next = findfirst(>(parse(Int, limit[1])), NEXT_LIMITS)
     return replace(asm, r"\.maxnreg\s+\d+" => next === nothing ? "" : ".maxnreg $(NEXT_LIMITS[next])")
 end
+
+# the machine code in a cubin as text, `nothing` if there is no `nvdisasm`
+has_disassembler() = isfile(first(CUDA_Compiler.nvdisasm()::Cmd))
+disassembled(cubin::String, options::Cmd=``) =
+    has_disassembler() ? read(`$(CUDA_Compiler.nvdisasm()::Cmd) --print-code $options $cubin`, String) : nothing
 
 # run `ptxas` on PTX code. returns the file with the machine code.
 function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
@@ -796,7 +824,7 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
         @debug "PTX compiler log:\n" * log _group=:CUDA
     end
     rm(ptx_input)
-    with_more = with_next_limit(job, asm, log)
+    with_more = with_next_limit(job, asm, log, () -> disassembled(ptxas_output))
     if with_more !== nothing
         rm(ptxas_output; force=true)
         return run_ptxas(job, with_more, options)
@@ -848,8 +876,7 @@ end
 
 # what `ptxas` makes of PTX code, as text, with the lines of the PTX code that instructions belong to
 function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
-    nvdisasm = CUDA_Compiler.nvdisasm()::Cmd
-    if !isfile(first(nvdisasm))
+    if !has_disassembler()
         @warn "`nvdisasm` is missing, so some kernels are compiled without optimizations that need to see their machine code." maxlog=1
         return nothing
     end
@@ -862,7 +889,7 @@ function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
     return kept_machine_code(key) do
         cubin = run_ptxas(job, asm, options)
         try
-            read(`$nvdisasm --print-code --print-line-info-ptx $cubin`, String)
+            disassembled(cubin, `--print-line-info-ptx`)
         finally
             rm(cubin)
         end
