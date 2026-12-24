@@ -174,6 +174,42 @@ ptx_lines(body) = split("header\n.visible .entry example(\n)\n{\n.reg .b32 %r<40
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.ge.f32 \t%p1, %r1, 0f40000000;\nmin.f32 \t%r2, %r1, 0f40000001;\nmin.f32 \t%r3, %r1, 0f40000001;")) == []
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.geu.f32 \t%p1, %r1, 0f7F800000;")) == [6]
 end
+# (also through copies and choices. The first of each pair leaves one number, the second doesn't)
+@testset "numbers that are copied on the way" begin
+    ten, eleven = "0f41200000", "0f41300000"
+    sees(body) = (lines = ptx_lines(body * "\nrcp.approx.f32 \t%r9, %r8;"); !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines)))
+    copied(limit) = "min.f32 \t%r2, %r1, $limit;\nmov.b32 \t%r3, %r2;\nmax.f32 \t%r8, %r3, $ten;"
+    @test sees(copied(ten)) && !sees(copied(eleven))
+    chosen(other) = "min.f32 \t%r2, %r1, $ten;\nselp.f32 \t%r3, %r2, $other, %p1;\nmax.f32 \t%r8, %r3, $ten;"
+    @test sees(chosen(ten)) && !sees(chosen("%r4"))
+    three(last) = "min.f32 \t%r2, %r1, $ten;\nmax.f32 \t%r3, %r2, 0f3F800000;\nmax.f32 \t%r8, %r3, $last;"
+    @test sees(three(ten)) && !sees(three("0f40000000"))
+    # each of the three lines can be the one that goes
+    @test only(constants_for_approximates(ptx_lines(three(ten) * "\nrcp.approx.f32 \t%r9, %r8;"))) == (9 => (false, [6, 7, 8, 9]))
+    @test sees("min.f32 \t%r2, %r1, $ten;\nmov.b32 \t%r3, 1092616192;\nmax.f32 \t%r8, %r2, %r3;")      # 10, as an integer
+    compared(copy, limit) = "setp.ge.f32 \t%p1, %r1, $ten;\n$copy\nsetp.le.f32 \t%p2, %r8, $limit;"
+    @test sees(compared("mov.b32 \t%r8, %r1;", ten)) && !sees(compared("mov.b32 \t%r8, %r1;", eleven))
+    @test sees(compared("selp.f32 \t%r8, %r1, %r2, %p3;", ten)) && !sees(compared("selp.f32 \t%r8, %r3, %r2, %p3;", ten))
+    # a register that is written on two ways
+    @test sees(compared("mov.b32 \t%r8, %r2;\n@%p3 bra \t\$L_1;\nmov.b32 \t%r8, %r1;\n\$L_1:", ten))
+end
+
+# What the pass takes for granted, looked at in the machine code. If this fails with a new version of `ptxas`, the version mustn't get into `ASSEMBLERS_LOOKED_AT`
+@testset "what the assembler does with constants" begin
+    head = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry kernel(.param .align 4 .b8 kernel_param_0[16], .param .u64 kernel_param_1)\n{\n" *
+           ".reg .pred %p<9>;\n.reg .f32 %f<40>;\n.reg .b64 %rd<9>;\nld.param.f32 %f1, [kernel_param_0];\nld.param.f32 %f2, [kernel_param_0+4];\nld.param.u64 %rd1, [kernel_param_1];\nld.global.f32 %f10, [%rd1];\n"
+    function reciprocals(body)      # that are left for the device
+        path = tempname(); write(path * ".ptx", head * body * "\nrcp.approx.ftz.f32 %f30, %f29;\nst.global.f32 [%rd1+4], %f30;\nret;\n}\n")
+        run(`$(CUDACore.CUDA_Compiler.ptxas()) --gpu-name sm_90 --output-file $path.cubin $path.ptx`)
+        return count("MUFU.RCP", read(`$(CUDACore.CUDA_Compiler.nvdisasm()) --print-code $path.cubin`, String))
+    end
+    @test reciprocals("mov.f32 %f29, 0f41200000;") == 0          # this is why no approximate instruction may get a constant
+    @test reciprocals("mov.f32 %f29, %f1;") == 1                 # a loaded number stays one
+    # instructions with loaded operands stay, also if others next to them have the same number written
+    @test reciprocals("mul.rn.f32 %f28, %f10, 0f41200000;\nst.global.f32 [%rd1+8], %f28;\nmul.rn.f32 %f29, %f1, %f2;") == 1
+    @test reciprocals("setp.gt.f32 %p1, %f10, 0f41200000;\nselp.f32 %f28, 0f41300000, 0f41400000, %p1;\nst.global.f32 [%rd1+8], %f28;\nadd.rn.f32 %f29, %f10, %f1;") == 1
+end
+
 @testset "limits that leave one number" begin
     limited(a, b, first = "max", second = "min") = constants_for_approximates(ptx_lines("$first.f32 \t%r2, %r1, $a;\n$second.f32 \t%r3, %r2, $b;\nrcp.approx.f32 \t%r4, %r3;"))
     @test isempty(limited("0f3F800000", "0f40000000"))             # between 1 and 2
@@ -224,6 +260,12 @@ end
         CUDACore.other_chips[] = true
         @test argument_bounds(identity, (a, 1.0f0)).numbers == 0
         CUDACore.other_chips[] = found
+        # nor has one with an assembler that nobody has looked at
+        @test CUDACore.assembler_was_looked_at(v"13.5.1") && !CUDACore.assembler_was_looked_at(v"13.6") && !CUDACore.assembler_was_looked_at(v"14.5")
+        found = CUDACore.has_unknown_assembler()
+        CUDACore.unknown_assembler[] = true
+        @test argument_bounds(identity, (a, 1.0f0)).numbers == 0
+        CUDACore.unknown_assembler[] = found
         integers(values...) = argument_bounds(identity, (KeptIntegers(values),)).numbers
         @test allunique([integers(1, 0), integers(0, 1), integers(1, 1), integers(1 << 32, 0), integers(1), integers(Int32(1), Int32(0)), integers(1, 0.0f0)])
         @test numbers_by_key[integers(-1, Int32(2), 1.0f0)].values == UInt32[0xffffffff, 0xffffffff, 2, 0x3f800000]

@@ -13,8 +13,8 @@
 #   number, but only once the device has compared both for each of the 2^32 numbers that `x` can be.
 #
 # As the instructions with known operands keep reading loaded numbers, `ptxas` finds no constant for them that it wasn't given here, see
-# [`constants_for_approximates`](@ref). There are ways that this doesn't see: three limits in a row, or a copy of `x` between two limits or
-# comparisons. `ptxas` 13.5 makes a constant of neither, nor of `x` behind `x == 2` (looked at in the machine code).
+# [`constants_for_approximates`](@ref). It follows copies of a number, too, and all limits that it passes. What an assembler really does was
+# looked at in its machine code, and one that nobody has looked at gets no numbers, see `ASSEMBLERS_LOOKED_AT`.
 
 struct PTXInstruction
     line::Int
@@ -398,11 +398,29 @@ literal(value::UInt32, type) = type == "f32" ? "0f" * uppercase(string(value; ba
 is_float(operand) = occursin(r"^0[fF][0-9a-fA-F]{8}$", operand)
 float_of(literal) = reinterpret(Float32, parse(UInt32, literal[3:end]; base=16))
 
-# The lines that compare a register with the same number in both directions, or for equality and in another way
+# Which registers' numbers can stand in each register: its own, those that it is a copy of, and both that it is chosen from. A register that
+# is written in several places can have any of them. Nobody knows what a line does that wasn't understood, so all its registers have one source
+function sources_of_registers(f::PTXFunction)
+    sources = Dict{String,Set{String}}()
+    of(r) = get!(() -> r in f.opaque ? Set((r, "?")) : Set((r,)), sources, r)
+    while true
+        before = sum(length, values(sources); init=0)
+        for i in f.instructions, o in copied_operands(i), r in i.results
+            is_register(o) && union!(of(r), of(o))
+        end
+        sum(length, values(sources); init=0) == before && return of
+    end
+end
+
+copied_operands(i::PTXInstruction) =
+    root(i.opcode) == "mov" ? i.operands : root(i.opcode) in ("selp", "slct") ? i.operands[1:2] : String[]
+
+# The lines that compare a number with the same known one in both directions, or for equality and in another way
 function equalities_in_two_steps(lines)
     found = Int[]
     for f in read_functions(lines)
         comparisons = Dict{Tuple{String,Float32},Vector{Pair{Char,Int}}}()
+        sources = sources_of_registers(f)
         for i in f.instructions
             m = match(r"^(?:setp\.(eq|ne|lt|le|gt|ge|equ|neu|ltu|leu|gtu|geu)\..*|(min|max)(?:\..*)?\.)f32$", i.opcode)
             m === nothing && continue
@@ -413,27 +431,43 @@ function equalities_in_two_steps(lines)
             # (behind `x >= 2`, `min(x, 2)` is 2, and what isn't below infinity is infinity)
             isinf(float_of(number)) && push!(found, i.line)
             direction = m[1] === nothing ? m[2][2] : m[1][1] in "en" ? '=' : (m[1][1] == 'l') == is_register(a) ? '<' : '>'
-            push!(get!(() -> Pair{Char,Int}[], comparisons, (x, float_of(number) + 0.0f0)), direction => i.line)
+            for source in sources(x)
+                push!(get!(() -> Pair{Char,Int}[], comparisons, (source, float_of(number) + 0.0f0)), direction => i.line)
+            end
         end
         foreach(is -> allequal(first.(is)) || append!(found, last.(is)), values(comparisons))
     end
-    return found
+    return unique!(sort!(found))
 end
 
-# The registers that are limited twice, with limits that leave one number: `min(max(x, 2), 1)`
+is_limit(i::PTXInstruction) = root(i.opcode) in ("min", "max") && endswith(i.opcode, ".f32")
+
+# The registers that limits leave one number for, as `min(max(x, 2), 1)` does, also with copies, choices and more limits on the way. Each
+# register gets the smallest and the largest number that it can have as far as limits tell, from all places where it is written
 function limited_to_one_number(instructions)
-    limits, one_number = Dict{String,Tuple{String,Float32}}(), Set{String}()
-    for _ in 1:2, i in instructions       # (a register can be written further up than it is read)
-        root(i.opcode) in ("min", "max") && endswith(i.opcode, ".f32") && count(is_float, i.operands) == 1 || continue
-        x, limit = is_float(i.operands[1]) ? (i.operands[2], float_of(i.operands[1])) : (i.operands[1], float_of(i.operands[2]))
-        before = get(limits, x, nothing)
-        if before !== nothing && before[1] != root(i.opcode)
-            low, high = root(i.opcode) == "max" ? (limit, before[2]) : (before[2], limit)
-            low < high || union!(one_number, i.results)
-        end
-        foreach(r -> limits[r] = (root(i.opcode), limit), i.results)
+    anything = (-Inf32, Inf32)
+    range = Dict{String,Tuple{Float32,Float32}}()
+    only_one(x) = isnan(x) ? anything : (x, x)
+    # (`mov.b32` can have the bits of a number as an integer. A special register or an argument can be anything)
+    range_of(o) = is_register(o) ? get(range, o, nothing) : is_float(o) ? only_one(float_of(o)) :
+                  (bits = tryparse(Int64, o)) === nothing ? anything : only_one(reinterpret(Float32, bits % UInt32))
+    together(a, b) = a === nothing ? b : b === nothing ? a : (min(a[1], b[1]), max(a[2], b[2]))
+    written = Set(r for i in instructions for r in i.results)
+    for i in instructions, o in i.operands      # (what nothing writes here, as an argument of a function, can be anything)
+        is_register(o) && !(o in written) && (range[o] = anything)
     end
-    return one_number
+    while true
+        before = copy(range)
+        for i in instructions
+            passes_on = is_limit(i) || !isempty(copied_operands(i))
+            ranges = map(range_of, is_limit(i) ? i.operands : copied_operands(i))
+            new = !passes_on ? anything : !is_limit(i) ? foldl(together, ranges) : any(isnothing, ranges) ? nothing :
+                  (f = root(i.opcode) == "max" ? max : min; (f(ranges[1][1], ranges[2][1]), f(ranges[1][2], ranges[2][2])))
+            new === nothing || foreach(r -> range[r] = together(get(range, r, nothing), new), i.results)
+        end
+        range == before && break
+    end
+    return Set(r for i in instructions if is_limit(i) for r in i.results if haskey(range, r) && range[r][1] == range[r][2])
 end
 
 """
@@ -471,12 +505,24 @@ function constants_for_approximates(lines)
                 o = pop!(pending)
                 o in sometimes || continue
                 for w in writers[o]
-                    # (of two limits that leave one number, either can go)
-                    o in limited && union!(through, (w.line, (b.line for r in w.operands for b in get(writers, r, ()))...))
+                    # (of the limits that leave one number, each can go)
+                    o in limited && union!(through, lines_of_limits(o, writers))
                     leads(w) && !(w.line in through) && (push!(through, w.line); append!(pending, w.operands))
                 end
             end
             found[i.line] = (any(must_be, i.operands), sort!(collect(through)))
+        end
+    end
+    return found
+end
+
+# the lines of all limits and copies that a register's number has passed
+function lines_of_limits(register, writers)
+    found, pending = Set{Int}(), [register]
+    while !isempty(pending)
+        for w in get(writers, pop!(pending), ())
+            (is_limit(w) || !isempty(copied_operands(w))) && !(w.line in found) || continue
+            push!(found, w.line); append!(pending, w.operands)
         end
     end
     return found
@@ -540,10 +586,22 @@ words(x::Union{Int64,UInt64}) = (x % UInt32, (x >>> 32) % UInt32)
 const argument_numbers = Ref(false)
 compiles_for_numbers() = argument_numbers[]
 
-# Whether the devices of this computer are of different kinds. A session has one kernel for all of them, and what one device computes
-# doesn't have to be what another one does. (Asked at the launch, and not when compiling: the kernel could come from the disk)
+# The versions of `ptxas` whose machine code was looked at: what do they do with approximate instructions, and with limits and comparisons
+# that leave one number? The test "what the assembler does with constants" looks again. After it has passed with a new version, add it here
+const ASSEMBLERS_LOOKED_AT = [v"13.5"]
+assembler_was_looked_at(version=compiler_version()) = any(v -> (v.major, v.minor) == (version.major, version.minor), ASSEMBLERS_LOOKED_AT)
+
+# Whether a launch can have known numbers here. With devices of different kinds it can't: a session has one kernel for all of them, and what
+# one computes doesn't have to be what another one does. (Asked at the launch, and not when compiling: the kernel could come from the disk)
 const other_chips = Ref{Union{Nothing,Bool}}(nothing)
 @inline has_other_chips() = (found = other_chips[]; found === nothing ? look_for_other_chips() : found)
+const unknown_assembler = Ref{Union{Nothing,Bool}}(nothing)
+@inline has_unknown_assembler() = (found = unknown_assembler[]; found === nothing ? look_at_assembler() : found)
+@noinline function look_at_assembler()
+    known = assembler_was_looked_at()
+    known || @warn "Kernels aren't compiled for the numbers in their arguments: nobody has looked yet at what ptxas $(compiler_version()) does with constants. See `CUDACore.ASSEMBLERS_LOOKED_AT`" maxlog=1
+    return unknown_assembler[] = !known
+end
 @noinline look_for_other_chips() = other_chips[] = functional() && !allequal(name(device) for device in devices())
 
 has_fields(::Type{T}) where {T} = isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
@@ -568,7 +626,7 @@ const numbers_lock = ReentrantLock()
 const last_numbers = Ref(NumbersOfLaunch(0, UInt32[]))
 
 @inline function known_numbers(f, args)
-    compiles_for_numbers() && !has_other_chips() || return UInt64(0)
+    compiles_for_numbers() && !has_other_chips() && !has_unknown_assembler() || return UInt64(0)
     key = add_key(number_key(f), _combine_fields(number_key, args))
     key === UInt64(0) && return key
     numbers = last_numbers[]
