@@ -121,6 +121,37 @@ end
     @test !occursin("bra", first(example_with_numbers(body, Dict("%p1" => false))))
 end
 
+ptx_lines(body) = split("header\n.visible .entry example(\n)\n{\n.reg .b32 %r<40>;\n" * join("\t" .* strip.(split(strip(body), '\n')), '\n') * "\n\tret;\n}\n", '\n')
+
+@testset "equal in two steps" begin
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ltu.f32 \t%p2, %r1, 0f43889333;")) == []
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ge.f32 \t%p2, %r1, 0f43889333;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.leu.f32 \t%p2, 0f43889333, %r1;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.eq.f32 \t%p1, %r1, 0f43889333;\nsetp.lt.f32 \t%p2, %r1, 0f43889333;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ge.f32 \t%p2, %r2, 0f43889333;\nsetp.ge.f32 \t%p3, %r1, 0f43889334;")) == []
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f00000000;\nsetp.ge.f32 \t%p2, %r1, 0f80000000;")) == [6, 7]      # 0 and -0
+end
+@testset "limits that leave one number" begin
+    limited(a, b, first = "max", second = "min") = constants_for_approximates(ptx_lines("$first.f32 \t%r2, %r1, $a;\n$second.f32 \t%r3, %r2, $b;\nrcp.approx.f32 \t%r4, %r3;"))
+    @test isempty(limited("0f3F800000", "0f40000000"))             # between 1 and 2
+    @test limited("0f40000000", "0f3F800000") == Dict(8 => (false, [6, 7, 8]))
+    @test limited("0f40000000", "0f40000000") == Dict(8 => (false, [6, 7, 8]))
+    @test isempty(limited("0f40000000", "0f3F800000", "min", "max")) && !isempty(limited("0f3F800000", "0f40000000", "min", "max"))
+end
+
+@testset "bytes of machine code" begin
+    # (a comment of 160,000 characters is in the file, and not in the code)
+    asm(body) = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry example(.param .u64 out)\n{\n.reg .b32 %r<9>;\n.reg .b64 %rd<2>;\nld.param.u64 %rd1, [out];\nmov.u32 %r1, %tid.x;\n$body\nst.global.u32 [%rd1], %r1;\nret;\n}\n"
+    function code(text)
+        path = tempname(); write(path * ".ptx", text)
+        run(`$(CUDACore.CUDA_Compiler.ptxas()) --gpu-name sm_90 --output-file $path.cubin $path.ptx`)
+        CUDACore.bytes_of_code(read(path * ".cubin"))
+    end
+    short, long = code(asm("")), code(asm(join(("mul.lo.u32 %r1, %r1, %r1;" for _ in 1:64), '\n')))
+    @test short > 0 && short % 16 == 0 && long - short >= 64 * 16
+    @test code(asm("") * "\n//" * "x"^160_000) == short
+end
+
 @testset "the numbers of a launch" begin
     before = argument_numbers[]
     try

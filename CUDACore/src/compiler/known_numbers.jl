@@ -324,6 +324,8 @@ function put_known_numbers(found::KnownNumbers, answers)
             # (it was one of several numbers, and is the only one now because of a branch)
             line in keys(before) && union!(givers, (i.line for f in found.functions for i in f.instructions if root(i.opcode) == "bra" && haskey(changed, i.line)))
         end
+        # behind `x <= known` and `x >= known`, `x` is a constant, as it is behind `x == known`
+        union!(givers, filter(l -> haskey(changed, l), equalities_in_two_steps(new)))
         isempty(givers) && return join(new, '\n')
         foreach(l -> delete!(changed, l), givers)
     end
@@ -381,6 +383,44 @@ end
 statement(i::PTXInstruction, opcode, operands) = "\t" * i.guard * opcode * " \t" * join([i.results; operands], ", ") * ";"
 literal(value::UInt32, type) = type == "f32" ? "0f" * uppercase(string(value; base=16, pad=8)) : string(type in ("u32", "b32") ? value : reinterpret(Int32, value))
 
+is_float(operand) = occursin(r"^0[fF][0-9a-fA-F]{8}$", operand)
+float_of(literal) = reinterpret(Float32, parse(UInt32, literal[3:end]; base=16))
+
+# The lines that compare a register with the same number in both directions, or for equality and in another way
+function equalities_in_two_steps(lines)
+    found = Int[]
+    for f in read_functions(lines)
+        comparisons = Dict{Tuple{String,Float32},Vector{Pair{Char,Int}}}()
+        for i in f.instructions
+            m = match(r"^setp\.(eq|ne|lt|le|gt|ge|equ|neu|ltu|leu|gtu|geu)\..*f32$", i.opcode)
+            m === nothing && continue
+            a, b = i.operands
+            is_register(a) == is_register(b) && continue
+            direction = m[1][1] in "en" ? '=' : (m[1][1] == 'l') == is_register(a) ? '<' : '>'
+            x, number = is_register(a) ? (a, b) : (b, a)
+            is_float(number) && push!(get!(() -> Pair{Char,Int}[], comparisons, (x, float_of(number) + 0.0f0)), direction => i.line)
+        end
+        foreach(is -> allequal(first.(is)) || append!(found, last.(is)), values(comparisons))
+    end
+    return found
+end
+
+# The registers that are limited twice, with limits that leave one number: `min(max(x, 2), 1)`
+function limited_to_one_number(instructions)
+    limits, one_number = Dict{String,Tuple{String,Float32}}(), Set{String}()
+    for _ in 1:2, i in instructions       # (a register can be written further up than it is read)
+        root(i.opcode) in ("min", "max") && endswith(i.opcode, ".f32") && count(is_float, i.operands) == 1 || continue
+        x, limit = is_float(i.operands[1]) ? (i.operands[2], float_of(i.operands[1])) : (i.operands[1], float_of(i.operands[2]))
+        before = get(limits, x, nothing)
+        if before !== nothing && before[1] != root(i.opcode)
+            low, high = root(i.opcode) == "max" ? (limit, before[2]) : (before[2], limit)
+            low < high || union!(one_number, i.results)
+        end
+        foreach(r -> limits[r] = (root(i.opcode), limit), i.results)
+    end
+    return one_number
+end
+
 """
     constants_for_approximates(lines) -> Dict{Int,Tuple{Bool,Vector{Int}}}
 
@@ -396,7 +436,8 @@ function constants_for_approximates(lines)
             push!(get!(() -> PTXInstruction[], writers, r), i)
         end
         # on some ways: one of those that write a register only needs constants
-        sometimes = Set{String}()
+        limited = limited_to_one_number(instructions)
+        sometimes = copy(limited)
         could_be(o) = is_literal(o) || o in sometimes
         leads(i) = is_pure(i) && (root(i.opcode) == "selp" ? any(could_be, i.operands[1:2]) : all(could_be, i.operands))
         while (more = [r for (r, is) in writers if !(r in sometimes) && any(leads, is)]; !isempty(more))
@@ -414,8 +455,10 @@ function constants_for_approximates(lines)
             while !isempty(pending)
                 o = pop!(pending)
                 o in sometimes || continue
-                for w in filter(leads, writers[o])
-                    w.line in through || (push!(through, w.line); append!(pending, w.operands))
+                for w in writers[o]
+                    # (of two limits that leave one number, either can go)
+                    o in limited && union!(through, (w.line, (b.line for r in w.operands for b in get(writers, r, ()))...))
+                    leads(w) && !(w.line in through) && (push!(through, w.line); append!(pending, w.operands))
                 end
             end
             found[i.line] = (any(must_be, i.operands), sort!(collect(through)))
@@ -628,13 +671,24 @@ end
 
 ## which code to take
 
-# What `ptxas` says about its code: how many groups of 32 threads fit into a processor, the bytes that a thread has to spill, and about
-# how many instructions there are
+# The machine code in what `ptxas` writes, an ELF file. (The file also has the PTX code in it, which gets shorter with numbers, too)
+function bytes_of_code(image::Vector{UInt8})
+    word(T, at) = ltoh(only(reinterpret(T, image[at+1:at+sizeof(T)])))
+    image[1:4] == b"\x7fELF" && image[5] == 2 || error("`ptxas` didn't write an ELF file of 64 bits")
+    headers, size, count, names = word(UInt64, 0x28), word(UInt16, 0x3a), word(UInt16, 0x3c), word(UInt16, 0x3e)
+    header(n) = Int(headers) + n * Int(size)
+    name_at = Int(word(UInt64, header(names) + 0x18))
+    is_code(n) = (at = name_at + Int(word(UInt32, header(n))); image[at+1:at+6] == b".text.")
+    return sum((Int(word(UInt64, header(n) + 0x20)) for n in 0:Int(count)-1 if is_code(n)); init=0)
+end
+
+# What `ptxas` says about its code: how many groups of 32 threads fit into a processor, the bytes that a thread has to spill, and how many
+# instructions there are
 function resources(@nospecialize(job::CompilerJob), asm::String)
     file, log = run_ptxas(job, asm, String[])
     registers = maximum(parse(Int, m[1]) for m in eachmatch(r"(\d+) registers", log); init=0)
     spilled = maximum(parse(Int, m[1]) for m in eachmatch(r"(\d+) bytes spill (?:stores|loads)", log); init=0)
-    instructions = filesize(file) ÷ 16
+    instructions = bytes_of_code(read(file)) ÷ 16
     rm(file)
     return (; warps=4 * min(16, 512 ÷ max(8, 8 * cld(registers, 8))), registers, spilled, instructions)
 end
@@ -675,7 +729,7 @@ function with_known_numbers(@nospecialize(job::CompilerJob), asm::String, entry:
     new = put_known_numbers(found, answers)
     old_code, new_code = resources(job, asm), resources(job, new)
     worse = is_worse(new_code, old_code)
-    @debug "Known numbers in $(job.source.def.name): $(worse ? "not used" : "used")" loads=old_code constants=new_code divisors=sum(length, found.question.divisors) kept=sum(a -> count(!=(0), a[2]), answers) _group=:CUDA
+    @debug "Known numbers in $(job.source.def.name): $(worse ? "not used" : "used")" loads=old_code constants=new_code divisors=sum(length, found.question.divisors) kept=sum(a -> count(!=(0), a[2]), answers)
     return worse ? asm : new, true
 end
 
