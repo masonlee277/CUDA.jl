@@ -142,6 +142,54 @@ function apply_policy(source::Core.MethodInstance, kw::NamedTuple)
 end
 
 """
+    CUDACore.name_accuracy!(name::Symbol, math::GPUCompiler.MathOptions; kernel=(;), without_shared_memory=(;))
+
+What the accuracy `name` is, which calculations in kernels can ask for with `GPUCompiler.with_accuracy`. A kernel for which the caller
+says nothing about its accuracy is compiled for the least accurate one of its calculations, with the options in `kernel`, and also those
+in `without_shared_memory` if it uses none. Its other calculations keep their own accuracy, and what is in none of them is exact.
+"""
+function name_accuracy!(name::Symbol, math::GPUCompiler.MathOptions; kernel::NamedTuple=(;), without_shared_memory::NamedTuple=(;))
+    known = get(ACCURACIES, name, nothing)
+    new = (; math, kernel, without_shared_memory)
+    known === nothing || known == new || isempty(ACCURACIES_NEEDED) ||
+        throw(ArgumentError("the accuracy `$name` can't change after a kernel was compiled that has it"))
+    ACCURACIES[name] = new
+    return
+end
+@public name_accuracy!
+const ACCURACIES = Dict{Symbol,@NamedTuple{math::GPUCompiler.MathOptions, kernel::NamedTuple, without_shared_memory::NamedTuple}}()
+const ACCURACIES_NEEDED = Dict{Core.MethodInstance,GPUCompiler.AccuraciesNeeded}()      # what is known about kernels, from compiling them once
+
+# `f(kw)` with the options for the calculations in a kernel that name their accuracy, of which the first try tells
+function with_accuracies(f, source::Core.MethodInstance, kw::NamedTuple)
+    # the caller says how accurate the kernel is
+    any(option -> get(kw, option, nothing) !== nothing, (:prec_div, :math_diet, :shared_recip, :accuracies)) && return f(merge((; accuracies=()), kw))
+    needed = @lock ACCURACIES_LOCK get(ACCURACIES_NEEDED, source, nothing)
+    for options in (needed === nothing ? (kw,) : (options_for(source, needed, kw), kw))
+        try
+            return f(options)
+        catch err
+            err isa GPUCompiler.AccuraciesNeeded || rethrow()
+            needed = err        # (or a method that the kernel calls has changed, and names other ones now)
+        end
+    end
+    @lock ACCURACIES_LOCK ACCURACIES_NEEDED[source] = needed
+    return f(options_for(source, needed, kw))
+end
+
+function options_for(source::Core.MethodInstance, needed::GPUCompiler.AccuraciesNeeded, kw::NamedTuple)
+    for name in needed.names
+        haskey(ACCURACIES, name) || error("$source has a calculation with the accuracy `$name`, and nobody has said what that is, see `CUDACore.name_accuracy!`")
+    end
+    least = ACCURACIES[argmax(name -> GPUCompiler.accuracy_loss(ACCURACIES[name].math), needed.names)]
+    (; prec_div, math_diet, shared_recip) = least.math
+    options = merge((; prec_div, math_diet, shared_recip, accuracies=Tuple(name => ACCURACIES[name].math for name in needed.names)),
+                    least.kernel, needed.shared_memory ? (;) : least.without_shared_memory)
+    return merge(options, NamedTuple(k => v for (k, v) in pairs(kw) if v !== nothing))
+end
+const ACCURACIES_LOCK = ReentrantLock()
+
+"""
     CUDACore.KERNEL_CACHE
 
 Optional cache of compiled kernels that outlives the session, or `nothing` (the default). It is
@@ -149,10 +197,12 @@ used when a kernel is in neither Julia's code cache nor a package image, and nev
 precompiling. A cache is a named tuple of functions, called with `cufunction_lock` held unless
 noted otherwise:
 
-- `lookup(job) -> Union{Nothing,CUDACompilerResults}`: the results of an earlier compilation of
-  `job`, which then skips code generation. Return the same object for later lookups, as it also
-  holds the kernel handles of this session.
-- `store(job, results)`: keep the results of a compilation. The job may be looked up again.
+- `lookup(job) -> Union{Nothing,CUDACompilerResults,GPUCompiler.AccuraciesNeeded}`: the results of
+  an earlier compilation of `job`, which then skips code generation. Return the same object for later
+  lookups, as it also holds the kernel handles of this session. If the compilation ended with
+  `AccuraciesNeeded`, return that.
+- `store(job, results)`: keep the results of a compilation, or the `AccuraciesNeeded` that it ended
+  with. The job may be looked up again.
 - `assemble(f, job, asm, needs_cudadevrt) -> Vector{UInt8}`: the image for the PTX code `asm`,
   calling `f()` to run `ptxas` and `nvlink`. Called without the lock.
 - `ask(job, image, question)`, optional: what `ask_device(image, question)` returns, now or earlier. Called without the lock.
@@ -1032,7 +1082,8 @@ end
         end
         cache = active_kernel_cache()
         if cache !== nothing
-            res = cache.lookup(job)::Union{Nothing,CUDACompilerResults}
+            res = cache.lookup(job)::Union{Nothing,CUDACompilerResults,GPUCompiler.AccuraciesNeeded}
+            res isa GPUCompiler.AccuraciesNeeded && throw(res)
             res === nothing || return res
         end
         assembled = get(assembling_jobs, job, nothing)
@@ -1045,7 +1096,14 @@ end
 # kept separate so that the cache-hit path above stays cheap
 @noinline function compile_and_store(job::CompilerJob)::CUDACompilerResults
     t0 = time_ns()
-    ptx = emit_ptx(job)
+    ptx = try
+        emit_ptx(job)
+    catch err
+        # (another session needn't generate this kernel to learn that)
+        cache = active_kernel_cache()
+        err isa GPUCompiler.AccuraciesNeeded && cache !== nothing && cache.store(job, err)
+        rethrow()
+    end
     compile_time = time_ns() - t0
     assembled = Threads.Condition(cufunction_lock)
     assembling_jobs[job] = assembled
