@@ -196,6 +196,47 @@ end
     end
 end
 
+KA.@kernel function transcendental_named!(out, out_also, quotient, a, b, name, name_also)
+    i = KA.@index(Global)
+    @inbounds out[i] = CUDACore.GPUCompiler.with_accuracy(transcendental, name, a[i], b[i])
+    @inbounds out_also[i] = CUDACore.GPUCompiler.with_accuracy(transcendental, name_also, a[i], b[i])
+    @inbounds quotient[i] = a[i] / b[i]
+end
+
+@testset "calculations that name their accuracy" begin
+    using CUDACore.CUDAKernels: math_options
+    n = 2^16
+    a, b = CuArray(exp.(range(-80f0, 80f0, n))), CuArray(Float32.(20 .* sin.(1:n)))
+    function alone(backend)
+        out = CuArray{NTuple{5,Float32}}(undef, n)
+        transcendental!(backend)(out, a, b; ndrange=n)
+        return reinterpret(UInt32, Array(out))
+    end
+    named!(backend, names...) = (outs = (CuArray{NTuple{5,Float32}}(undef, n), CuArray{NTuple{5,Float32}}(undef, n), similar(a));
+                                 transcendental_named!(backend)(outs..., a, b, map(Val, names)...; ndrange=n);
+                                 map(out -> reinterpret(UInt32, Array(out)), outs))
+    # nobody has said what this is
+    @test_throws "accuracy `unheard_of`" named!(CUDABackend(), :unheard_of, :unheard_of)
+
+    backends = (test_exact = CUDABackend(), test_fast = CUDABackend(; prec_div=0, math_diet=:sfu_diet_keep_pow, codegen=:nvvm),
+                test_corrected = CUDABackend(; shared_recip=:rcp_2nr_markstein_all))
+    CUDACore.name_accuracy!(:test_exact, math_options(backends.test_exact))
+    CUDACore.name_accuracy!(:test_fast, math_options(backends.test_fast); kernel=(; codegen=:nvvm))
+    CUDACore.name_accuracy!(:test_corrected, math_options(backends.test_corrected); without_shared_memory=(; lsr=false))
+    exact_quotient = reinterpret(UInt32, Array(a) ./ Array(b))
+    normal = isfinite.(Array(a) ./ Array(b)) .& .!issubnormal.(Array(a) ./ Array(b))
+    for first in keys(backends), second in keys(backends)
+        out, out_also, quotient = named!(CUDABackend(), first, second)
+        @test out == alone(backends[first]) && out_also == alone(backends[second])
+        @test quotient[normal] == exact_quotient[normal]
+    end
+    # the caller says how accurate the kernel is
+    out, out_also, _ = named!(backends.test_fast, :test_exact, :test_corrected)
+    @test out == out_also == alone(backends.test_fast)
+    # an accuracy that kernels have can't change
+    @test_throws ArgumentError CUDACore.name_accuracy!(:test_fast, math_options(backends.test_exact))
+end
+
 KA.@kernel function store_global_linear!(A)
     I = KA.@index(Global, Linear)
     @inbounds A[I] = I
