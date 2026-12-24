@@ -229,7 +229,7 @@ end
         # (and it sees them all, folded or not)
         @test !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines))
     end
-    # An integer that swallows the other operand leaves a number, too. So integers only get into sums and differences
+    # An integer that swallows the other operand leaves a number, too, and so do sums in which it cancels out. So no integer calculation gets one
     for calculation in ("mul.lo.s32 %r21, %r10, 0;", "and.b32 %r21, %r10, 0;", "or.b32 %r21, %r10, -1;", "shl.b32 %r21, %r10, 32;", "mad.lo.s32 %r21, %r10, 0, 3;")
         @test reciprocals(".reg .b32 %r<30>;\nld.global.u32 %r10, [%rd1];\n$calculation\nadd.s32 %r22, %r21, 3;\ncvt.rn.f32.s32 %f29, %r22;") == 0      # (as `ptxas` 13.5 does it)
     end
@@ -241,16 +241,23 @@ end
     # `%r1` holds a known integer here, whatever its value is
     known = Set(["%r1"])
     use(line) = CUDACore.use_of(CUDACore.read_statement(1, line), known)
-    swallowing = ("mul.lo.s32", "mul.hi.u32", "mul.wide.s32", "and.b32", "or.b32", "shl.b32", "shr.u32", "shr.s32", "min.u32", "max.u32", "min.s32", "rem.u32", "div.s32", "bfe.u32", "setp.lt.u32", "setp.ge.s32", "mul24.lo.s32")
+    swallowing = ("add.s32", "sub.s32", "add.s64", "mul.lo.s32", "mul.hi.u32", "mul.wide.s32", "and.b32", "or.b32", "shl.b32", "shr.u32", "shr.s32", "min.u32", "max.u32", "min.s32", "rem.u32", "div.s32", "bfe.u32", "setp.lt.u32", "setp.ge.s32", "mul24.lo.s32")
     for opcode in swallowing
         result = startswith(opcode, "setp") ? "%p1" : "%r21"
         @test use("\t$opcode \t$result, %r10, %r1;") === :nothing && use("\t$opcode \t$result, %r1, %r10;") === :nothing
     end
     @test use("\tmad.lo.s32 \t%r21, %r10, %r1, %r11;") === :nothing && use("\tmad.lo.s32 \t%r21, %r10, %r11, %r1;") === :nothing
-    for opcode in ("add.s32", "sub.s32", "add.s64", "add.rn.f32", "mul.rn.f32", "max.f32", "setp.lt.f32")
+    for opcode in ("add.rn.f32", "mul.rn.f32", "max.f32", "setp.lt.f32")
         @test use("\t$opcode \t$(startswith(opcode, "setp") ? "%p1" : "%r21"), %r10, %r1;") === :number
     end
     @test use("\tselp.b32 \t%r21, %r10, %r1, %p1;") === :number
+
+    # A choice or a copy gets one, but not if a calculation behind it reads the result, also through another copy
+    chosen = "selp.b32 \t%r21, %r10, %r2, %p1;\n"
+    @test occursin("selp.b32 \t%r21, %r10, 1073741824, %p1;", first(example_with_numbers(chosen * "add.rn.f32 \t%r30, %r21, %r10;", Dict())))
+    for behind in ("add.s32 \t%r30, %r21, %r10;", "mov.b32 \t%r22, %r21;\nadd.s32 \t%r30, %r22, %r10;", "selp.b32 \t%r22, %r21, %r10, %p2;\nshl.b32 \t%r30, %r22, 3;")
+        @test occursin("selp.b32 \t%r21, %r10, %r2, %p1;", first(example_with_numbers(chosen * behind, Dict())))
+    end
 end
 
 @testset "limits that leave one number" begin

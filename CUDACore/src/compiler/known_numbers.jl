@@ -157,13 +157,13 @@ function use_of(i::PTXInstruction, known)
     end
     # behind `x == known`, `x` is a constant, too
     occursin(r"^set.*\.(eq|ne|equ|neu)\.", i.opcode) && return :nothing
-    # An integer can swallow the other operand: `n * 0`, `n & 0`, `n | -1` or `n << 32` have one value for each `n`, and so has the unsigned
-    # `n < 0`. In a sum or a difference the other operand always comes through, and a choice or a copy has it or not
-    is_integer_calculation(i) && !(root(i.opcode) in ("add", "sub")) && return :nothing
+    is_integer_calculation(i) && return :nothing
     return :number
 end
 
-# (all that isn't about floating-point numbers, or about the way that a predicate decides. A conversion from an integer is one, too)
+# No integer calculation gets a known number. It could swallow the other operand, as in `n * 0`, `n & 0` or `n << 32`, or let it cancel out
+# later, as in `(n + 3) - n` or `((n & 7) + 8) >> 3`: one number is left then, and `ptxas` computes what depends on it by itself.
+# (This is all that isn't about floating-point numbers, or about the way that a predicate decides. A conversion from an integer is one, too)
 is_integer_calculation(i::PTXInstruction) = !(root(i.opcode) in ("selp", "slct", "mov")) && occursin(r"\.[subB](8|16|32|64)(x2)?$", i.opcode)
 
 is_word(r) = startswith(r, r"%[rf]\d")
@@ -378,12 +378,16 @@ function put_known_numbers!(changed, found::KnownNumbers, n, words, differ)
         end
         length(choices) + length(truth) == size && break
     end
+    calculated = registers_for_integers(f)
     for i in f.instructions
         use = use_of(i, known)
+        # (a copy or a choice would hand the number on to it)
+        hands_on = !isempty(copied_operands(i)) && any(in(calculated), i.results)
+        hands_on && (use = :nothing)
         decided = root(i.opcode) == "bra" ? match(PTX_REGISTER, i.guard) : nothing
         if decided !== nothing && haskey(truth, decided.match)
             changed[i.line] = truth[decided.match] == !occursin("!", i.guard) ? "\t$(i.opcode) \t$(only(i.operands));" : ""
-        elseif haskey(choices, i.line)
+        elseif haskey(choices, i.line) && !(hands_on && is_literal_or_known(choices[i.line], value))
             changed[i.line] = statement(i, "mov." * last(split(i.opcode, '.')), [choices[i.line]])
         elseif i.opcode in ("and.pred", "or.pred") && count(o -> haskey(truth, o), i.operands) == 1 && !haskey(truth, only(i.results))
             changed[i.line] = statement(i, "mov.pred", filter(o -> !haskey(truth, o), i.operands))
@@ -396,6 +400,20 @@ function put_known_numbers!(changed, found::KnownNumbers, n, words, differ)
         end
     end
     return changed
+end
+
+is_literal_or_known(o, value) = is_literal(o) || haskey(value, o)
+
+# The registers that an integer calculation reads, also through copies and choices
+function registers_for_integers(f::PTXFunction)
+    found = Set(o for i in f.instructions if is_integer_calculation(i) for o in i.operands if is_register(o))
+    while true
+        before = length(found)
+        for i in f.instructions
+            any(in(found), i.results) && union!(found, filter(is_register, copied_operands(i)))
+        end
+        length(found) == before && return found
+    end
 end
 
 statement(i::PTXInstruction, opcode, operands) = "\t" * i.guard * opcode * " \t" * join([i.results; operands], ", ") * ";"
