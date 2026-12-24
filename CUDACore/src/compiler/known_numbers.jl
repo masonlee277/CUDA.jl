@@ -464,6 +464,7 @@ constant_numbers(T) = false
 # whether to compile kernels for them. (Not an uppercase name as other switches have, which are a part of the key of each kernel on
 # disk: the numbers are part of it already.)
 const argument_numbers = Ref(false)
+compiles_for_numbers() = argument_numbers[]
 
 has_fields(::Type{T}) where {T} = isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
 
@@ -481,7 +482,7 @@ const numbers_lock = ReentrantLock()
 const last_numbers = Ref(zero(UInt64))
 
 @inline function known_numbers(f, args)
-    argument_numbers[] || return UInt64(0)
+    compiles_for_numbers() || return UInt64(0)
     key = add_key(number_key(f), _combine_fields(number_key, args))
     key === UInt64(0) || key === last_numbers[] || remember_numbers(key, f, args)
     return key
@@ -626,4 +627,13 @@ function with_known_numbers(@nospecialize(job::CompilerJob), asm::String, entry:
     worse = is_worse(new_code, old_code)
     @debug "Known numbers in $(job.source.def.name): $(worse ? "not used" : "used")" loads=old_code constants=new_code divisors=sum(length, found.question.divisors) kept=sum(a -> count(!=(0), a[2]), answers) _group=:CUDA
     return worse ? asm : new, true
+end
+
+# Whoever looks at the PTX code of a kernel sees what runs
+function GPUCompiler.code_native(io::IO, @nospecialize(job::CUDAKernelJob); raw::Bool=false, dump_module::Bool=false)
+    job.config.params.argument_bounds.numbers === UInt64(0) &&
+        return invoke(GPUCompiler.code_native, Tuple{IO,CompilerJob}, io, job; raw, dump_module)
+    ptx = emit_ptx(job)
+    asm, _ = with_known_numbers(job, ptx.asm, ptx.entry, ptx.known_words)
+    return GPUCompiler.highlight(io, asm, GPUCompiler.source_code(job.config.target))
 end
