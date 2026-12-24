@@ -1,5 +1,5 @@
-using CUDACore: argument_bounds, argument_numbers, ask_device, constant_numbers, constants_for_approximates, find_known_numbers, is_approximate,
-                known_numbers, put_known_numbers, read_functions, values_of_numbers
+using CUDACore: argument_bounds, argument_numbers, ask_device, constant_numbers, constants_for_approximates, find_known_numbers, is_approximate, known_numbers,
+                last_numbers, numbers_by_key, NumbersOfLaunch, put_known_numbers, read_functions
 
 # parameters that say so, and the same ones in a type that doesn't
 struct KeptParameters{T}
@@ -122,12 +122,22 @@ end
         orders = [KeptParameters(x[1], x[2], (x[3], x[4]), x[5], x[6], (x[7], x[8])) for x in (circshift(Float32.(1:8), n) for n in 0:7)]
         swapped = [KeptParameters(x[1], x[2], (x[3], x[4]), x[5], x[6], (x[7], x[8])) for n in 1:7 for x in ([Float32.(1:n-1); n + 1.0f0; Float32(n); Float32.(n+2:8)],)]
         @test allunique(argument_bounds(identity, (p,)).numbers for p in [orders; swapped])
-        @test values_of_numbers[key] == reinterpret(UInt32, [273.16f0, 0.3f0, 1.0f0, 9.0f0, 0.1f0, 0.0f0])
+        @test numbers_by_key[key].values == reinterpret(UInt32, [273.16f0, 0.3f0, 1.0f0, 9.0f0, 0.1f0, 0.0f0])
         @test known_numbers(identity, ((; nested=(a, 3.0f0)),)) != 0
         known_numbers(identity, (a,))
         allocated(p) = @allocated known_numbers(identity, (p,))
         allocated(a)
         @test allocated(a) == 0
+        # a hash with the numbers of somebody else is an error, and not a wrong result
+        try
+            numbers_by_key[key] = NumbersOfLaunch(key, reinterpret(UInt32, [273.16f0, 0.3f0, 9.0f0, 1.0f0, 0.1f0, 0.0f0]))
+            last_numbers[] = NumbersOfLaunch(0, UInt32[])
+            @test_throws "the same hash" known_numbers(identity, (a, 1.0f0))
+            @test known_numbers(identity, (b, 1.0f0)) != 0
+        finally
+            delete!(numbers_by_key, key)
+            last_numbers[] = NumbersOfLaunch(0, UInt32[])
+        end
     finally
         argument_numbers[] = before
     end
@@ -154,6 +164,11 @@ end
         for p in (parameters(273.16f0), parameters(67.0f0, 1.0f0), parameters(3.0f0))
             @test same(results(false, p), results(true, p))
         end
+
+        # two models with other parameters, stepped in turns: each launch gets its own numbers
+        models = (parameters(273.16f0), parameters(67.0f0), parameters(3.0f0, 1.0f0))
+        right = map(p -> results(false, p), models)
+        @test all(same(results(true, models[n]), right[n]) for _ in 1:3 for n in eachindex(models))
 
         # launched with other numbers than it was compiled for, a kernel loads them, and is compiled once more for that
         argument_numbers[] = true

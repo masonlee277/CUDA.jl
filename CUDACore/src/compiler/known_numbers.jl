@@ -476,26 +476,48 @@ has_fields(::Type{T}) where {T} = isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <
 # (not the same for `b` and `a`: parameters that change places are others)
 @inline add_key(a, b) = (h = (bitrotate(UInt64(a), 5) ⊻ UInt64(b)) * 0x9e3779b97f4a7c15; h ⊻ (h >> 32))
 
-# the numbers that belong to such a hash, in the order of `number_leaves!`
-const values_of_numbers = Dict{UInt64,Vector{UInt32}}()
+# The numbers that belong to such a hash, in the order of `number_leaves!`
+mutable struct NumbersOfLaunch
+    const key::UInt64
+    const values::Vector{UInt32}
+end
+const numbers_by_key = Dict{UInt64,NumbersOfLaunch}()
 const numbers_lock = ReentrantLock()
-const last_numbers = Ref(zero(UInt64))
+const last_numbers = Ref(NumbersOfLaunch(0, UInt32[]))
 
 @inline function known_numbers(f, args)
     compiles_for_numbers() || return UInt64(0)
     key = add_key(number_key(f), _combine_fields(number_key, args))
-    key === UInt64(0) || key === last_numbers[] || remember_numbers(key, f, args)
+    key === UInt64(0) && return key
+    numbers = last_numbers[]
+    numbers.key === key || (numbers = remember_numbers(key, f, args))
+    # (two sets of numbers with one hash are next to impossible, but nobody would notice that a kernel has the wrong ones)
+    position_behind(numbers.values, 1, (f, args), false) === length(numbers.values) + 1 || throw_same_hash()
     return key
 end
 
+@noinline throw_same_hash() = error("Two launches have other numbers and the same hash of them. Switch off kernels with known numbers: AEOLUS_INFRA_DISABLE=F181")
+
 @noinline function remember_numbers(key, f, args)
-    Base.@lock numbers_lock get!(values_of_numbers, key) do
+    numbers = Base.@lock numbers_lock get!(numbers_by_key, key) do
         values = UInt32[]
         foreach(x -> collect_numbers!(values, x, false), (f, args...))
-        values
+        NumbersOfLaunch(key, values)
     end
-    last_numbers[] = key
-    return
+    last_numbers[] = numbers
+    return numbers
+end
+
+values_of(bounds::ArgumentBounds) =
+    (numbers = Base.@lock numbers_lock get(numbers_by_key, bounds.numbers, nothing); numbers === nothing ? nothing : numbers.values)
+
+# Do the numbers of `x` stand in `values` from position `n` on? The position behind them, or 0
+@inline position_behind(values, n, x::Float32, inside) =
+    !inside ? n : 0 < n <= length(values) && @inbounds(values[n]) === reinterpret(UInt32, x) ? n + 1 : 0
+@inline @generated function position_behind(values, n, x::T, inside) where {T}
+    has_fields(T) || return :n
+    steps = [:(n = position_behind(values, n, getfield(x, $i), inside)) for i in 1:fieldcount(T)]
+    return :(inside |= constant_numbers(T); $(steps...); n)
 end
 
 function collect_numbers!(values, @nospecialize(x), inside)
@@ -528,7 +550,7 @@ function known_words(@nospecialize(job::CompilerJob), entry::LLVM.Function, para
     for (arg, T) in enumerate(job.source.specTypes.parameters)
         number_leaves!(leaves, T, arg, 0, false, job.world)
     end
-    values = Base.@lock numbers_lock values_of_numbers[key]
+    values = values_of(job.config.params.argument_bounds)::Vector{UInt32}
     length(leaves) == length(values) || error("The numbers of a launch don't belong to the arguments of its kernel")
     args = GPUCompiler.classify_arguments(job, entry.function_type; post_optimization=true)
     # (the kernel state is the first one)
