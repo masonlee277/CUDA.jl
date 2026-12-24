@@ -52,6 +52,16 @@ end
     from_cache(a, b) = (@inbounds a[index()] = CUDA.Const(b)[index()]; return)
     @test accesses(from_cache, a, b) == [(1, 0, "written"), (2, 0, "read")]
 
+    # loads and stores with a hint for the cache are assembly
+    function with_hints(a, b, c)
+        i = threadIdx().x
+        x = CUDA.unsafe_cached_load_evict_last(pointer(b), i, Val(4)) + CUDA.unsafe_load_evict_first(pointer(b), i + 1, Val(4))
+        z = CUDA.unsafe_cached_load(reinterpret(Core.LLVMPtr{ComplexF32,1}, pointer(c)), i, Val(8))
+        CUDA.unsafe_store_evict_first!(pointer(a), x + real(z), i, Val(4))
+        return
+    end
+    @test accesses(with_hints, a, b, c) == [(1, 0, "written"), (2, 0, "read"), (3, 0, "read")]
+
     # memory that belongs to the launch
     function through_shared_memory(a)
         s = CuStaticSharedArray(Float32, 32)
