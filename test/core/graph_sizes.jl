@@ -104,6 +104,10 @@ end
     @test_throws ArgumentError capture() do
         launch_for_entries(() -> (a(); b()), a.entries, 1)
     end
+    # only one number is set, so the blocks have one dimension
+    @test_throws ArgumentError capture() do
+        launch_for_entries(() -> (@cuda threads=1 blocks=(2, 3) visit!(a.visited, a.blocks, a.list, a.entries, per_block)), a.entries, per_block)
+    end
     alone = capture() do
         launch_for_entries(() -> (@cuda threads=1 blocks=cld(most, per_block) visit!(a.visited, a.blocks, a.list, a.entries, per_block)), a.entries, per_block)
     end
