@@ -160,15 +160,19 @@ function with_accuracies(f, source::Core.MethodInstance, kw::NamedTuple)
     # the caller says how accurate the kernel is
     any(option -> get(kw, option, nothing) !== nothing, (:prec_div, :math_diet, :shared_recip, :accuracies)) && return f(merge((; accuracies=()), kw))
     needed = @lock ACCURACIES_LOCK get(ACCURACIES_NEEDED, source, nothing)
-    if needed === nothing
+    for options in (needed === nothing ? (kw,) : (options_for(source, needed, kw), kw))
         try
-            return f(kw)
+            return f(options)
         catch err
             err isa GPUCompiler.AccuraciesNeeded || rethrow()
-            needed = err
+            needed = err        # (or a method that the kernel calls has changed, and names other ones now)
         end
-        @lock ACCURACIES_LOCK ACCURACIES_NEEDED[source] = needed
     end
+    @lock ACCURACIES_LOCK ACCURACIES_NEEDED[source] = needed
+    return f(options_for(source, needed, kw))
+end
+
+function options_for(source::Core.MethodInstance, needed::GPUCompiler.AccuraciesNeeded, kw::NamedTuple)
     for name in needed.names
         haskey(ACCURACIES, name) || error("$source has a calculation with the accuracy `$name`, and nobody has said what that is, see `CUDACore.name_accuracy!`")
     end
@@ -176,7 +180,7 @@ function with_accuracies(f, source::Core.MethodInstance, kw::NamedTuple)
     (; prec_div, math_diet, shared_recip) = least.math
     options = merge((; prec_div, math_diet, shared_recip, accuracies=Tuple(name => ACCURACIES[name].math for name in needed.names)),
                     least.kernel, needed.shared_memory ? (;) : least.without_shared_memory)
-    return f(merge(options, NamedTuple(k => v for (k, v) in pairs(kw) if v !== nothing)))
+    return merge(options, NamedTuple(k => v for (k, v) in pairs(kw) if v !== nothing))
 end
 const ACCURACIES_LOCK = ReentrantLock()
 

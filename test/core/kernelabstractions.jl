@@ -233,6 +233,27 @@ end
     # the caller says how accurate the kernel is
     out, out_also, _ = named!(backends.test_fast, :test_exact, :test_corrected)
     @test out == out_also == alone(backends.test_fast)
+    # a session that goes on while its code is edited: what a calculation says now counts, and not what it said before
+    @eval edited(x, y) = CUDACore.GPUCompiler.with_accuracy(/, Val(:test_fast), x, y)
+    @eval KA.@kernel function editable!(out, a, b)
+        i = KA.@index(Global)
+        @inbounds out[i] = edited(a[i], b[i])
+    end
+    c = CuArray(1 .+ rand(Float32, n))
+    function ratios()
+        out = similar(c)
+        Base.invokelatest(() -> editable!(CUDABackend())(out, c, b; ndrange=n))
+        return reinterpret(UInt32, Array(out))
+    end
+    fast, exact = ratios(), reinterpret(UInt32, Array(c) ./ Array(b))
+    @test fast != exact
+    @eval edited(x, y) = x / y                                                                  # the mark is gone
+    @test ratios() == exact
+    @eval edited(x, y) = CUDACore.GPUCompiler.with_accuracy(/, Val(:test_exact), x, y)          # another name
+    @test ratios() == exact
+    @eval edited(x, y) = CUDACore.GPUCompiler.with_accuracy(/, Val(:test_fast), x, y)           # and back
+    @test ratios() == fast
+
     # an accuracy that kernels have can't change
     @test_throws ArgumentError CUDACore.name_accuracy!(:test_fast, math_options(backends.test_exact))
 end
