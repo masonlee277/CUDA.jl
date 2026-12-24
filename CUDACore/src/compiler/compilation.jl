@@ -50,19 +50,24 @@ function normalize_clustersize(clustersize)
 end
 
 """
-    ArgumentBounds(reach, small_integers)
+    ArgumentBounds(reach, small_integers, constants=NO_CONSTANTS)
 
-What a kernel is compiled to assume about the magnitude of its arguments:
+What a kernel is compiled to assume about the integers and arrays in its arguments:
 
 - every access to a device array is less than `2^reach - 2^24` bytes away from the pointer that
   the array holds, unless `reach` is 0 (see `GPUCompiler.kernel_argument_reach`);
 - with `small_integers`, every `Int64` is between `-2^30` and `2^30`
-  (see `GPUCompiler.kernel_argument_small_integers`).
+  (see `GPUCompiler.kernel_argument_small_integers`);
+- the integers that an argument names have these values, in the order of their names (see
+  [`constant_fields`](@ref) and `GPUCompiler.kernel_argument_constants`).
 """
 struct ArgumentBounds
     reach::UInt8
     small_integers::Bool
+    constants::NTuple{8,Int32}
 end
+const NO_CONSTANTS = ntuple(_ -> typemin(Int32), fieldcount(fieldtype(ArgumentBounds, :constants)))
+ArgumentBounds(reach, small_integers) = ArgumentBounds(reach, small_integers, NO_CONSTANTS)
 ArgumentBounds() = ArgumentBounds(0x00, false)
 
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
@@ -94,6 +99,7 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_l2_256b, h)
     h = hash(params.argument_bounds.reach, h)
     h = hash(params.argument_bounds.small_integers, h)
+    h = hash(params.argument_bounds.constants, h)
 
     return h
 end
@@ -106,6 +112,7 @@ const SWITCHES = Ref(zero(UInt))
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
+    ARGUMENT_CONSTANTS[] = GPUCompiler.is_enabled("F150") && "F150" in GPUCompiler.listed_names("AEOLUS_INFRA_ENABLE")
     return
 end
 

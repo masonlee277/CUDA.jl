@@ -57,6 +57,13 @@ in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it of
 """
 const ARGUMENT_BOUNDS = Ref(true)
 
+"""
+    CUDACore.ARGUMENT_CONSTANTS
+
+Whether kernels are compiled for the values of the integers that their arguments name, see [`constant_fields`](@ref).
+"""
+const ARGUMENT_CONSTANTS = Ref(false)
+
 # Alignment check for streaming stores: base pointer AND leading row pitch must be 32B-aligned
 # (prevents unaligned H=5 sector-eviction regressions such as Nx+2H = 138/778/1034).
 @inline function alias_streaming_aligned(a::CuDeviceArray{T,N}) where {T,N}
@@ -629,11 +636,42 @@ end
     end
 end
 
+"""
+    constant_fields(::Type{T}) -> Tuple{Vararg{Symbol}}
+
+The `Int64` fields of a converted argument of type `T` whose values stay the same from launch to launch, as the size of
+a grid does. A kernel is compiled for these values, and has no comparison left whose outcome they decide. Launched with
+other values, it is compiled once more, and then it loads them.
+
+Extend this for a type that brings such numbers to many kernels. Not for a number that changes while a program runs, or
+each of its values gets a kernel of its own. If several arguments of a kernel have such fields, all of them need the same
+values, or none counts. Numbers beyond the first $(length(NO_CONSTANTS)), or beyond 32 bits, don't count either.
+"""
+constant_fields(::Type) = ()
+
+const DIFFERENT_CONSTANTS = map(_ -> typemax(Int32), NO_CONSTANTS)
+same_constants(a, b) = a === NO_CONSTANTS || a === b ? b : b === NO_CONSTANTS ? a : DIFFERENT_CONSTANTS
+
+# the values of these integers in the converted kernel arguments
+@inline function _constants(x::T) where {T}
+    names = constant_fields(T)
+    if !isempty(names)
+        length(names) <= length(NO_CONSTANTS) || return DIFFERENT_CONSTANTS
+        values = map(name -> getfield(x, name)::Int64, names)
+        all(value -> typemin(Int32) < value < typemax(Int32), values) || return DIFFERENT_CONSTANTS
+        return ntuple(i -> i <= length(names) ? values[i] % Int32 : typemin(Int32), length(NO_CONSTANTS))
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
+        return _combine_fields(_constants, x)
+    else
+        return NO_CONSTANTS
+    end
+end
+
 @inline @generated function _combine_fields(f, x::T) where {T}
     n = fieldcount(T)
     # only the fields that `_alias_leaves` and `_integer_leaves` look at
     fields = filter(i -> isconcretetype(fieldtype(T, i)), 1:n)
-    combine = f === typeof(pointer_displacement) ? :+ : :max
+    combine = f === typeof(pointer_displacement) ? :+ : f === typeof(_constants) ? :same_constants : :max
     if n > 1 && length(fields) == n && allequal(fieldtype(T, i) for i in 1:n)
         return quote
             largest = f(getfield(x, 1))
@@ -643,7 +681,7 @@ end
             return largest
         end
     end
-    return foldl((a, i) -> :($combine($a, f(getfield(x, $i)))), fields; init=0)
+    return foldl((a, i) -> :($combine($a, f(getfield(x, $i)))), fields; init=f === typeof(_constants) ? NO_CONSTANTS : 0)
 end
 
 const MIN_ARGUMENT_REACH = 0x1f    # signed 32-bit byte offsets
@@ -662,7 +700,8 @@ The strongest bounds that hold for a converted callable and its converted argume
     bits = 64 - leading_zeros(distance + 1 << 24)
     reach = bits > MAX_ARGUMENT_REACH ? 0x00 : max(bits % UInt8, MIN_ARGUMENT_REACH)
     magnitude = max(_integer_magnitude(f), _combine_fields(_integer_magnitude, args))
-    return ArgumentBounds(reach, magnitude <= 1 << 30)
+    constants = ARGUMENT_CONSTANTS[] ? same_constants(_constants(f), _combine_fields(_constants, args)) : NO_CONSTANTS
+    return ArgumentBounds(reach, magnitude <= 1 << 30, constants === DIFFERENT_CONSTANTS ? NO_CONSTANTS : constants)
 end
 
 # the bounds to compile a kernel for when its arguments aren't known yet
@@ -673,7 +712,8 @@ default_argument_bounds() =
 # arguments of which `actual` ones hold. what it wasn't compiled to assume stays that way.
 @inline function weaken(compiled::ArgumentBounds, actual::ArgumentBounds)
     reach = compiled.reach == 0 || actual.reach == 0 ? 0x00 : max(compiled.reach, actual.reach)
-    return ArgumentBounds(reach, compiled.small_integers & actual.small_integers)
+    return ArgumentBounds(reach, compiled.small_integers & actual.small_integers,
+                          compiled.constants === actual.constants ? compiled.constants : NO_CONSTANTS)
 end
 
 function GPUCompiler.kernel_argument_reach(@nospecialize(job::CUDAKernelJob))
@@ -688,6 +728,31 @@ function GPUCompiler.kernel_argument_small_integers(@nospecialize(job::CUDAKerne
     leaves = Tuple{Int,Int}[]
     for (arg, T) in enumerate(job.source.specTypes.parameters)
         _integer_leaves!(leaves, T, arg, 0)
+    end
+    return leaves
+end
+
+function GPUCompiler.kernel_argument_constants(@nospecialize(job::CUDAKernelJob))
+    constants = job.config.params.argument_bounds.constants
+    constants === NO_CONSTANTS && return nothing
+    leaves = Tuple{Int,Int,Int}[]
+    for (arg, T) in enumerate(job.source.specTypes.parameters)
+        _constant_leaves!(leaves, constants, T, arg, 0, job.world)
+    end
+    return leaves
+end
+
+function _constant_leaves!(leaves, constants, @nospecialize(T), arg::Int, offset::Int, world::UInt)
+    T isa DataType && isconcretetype(T) || return leaves
+    names = Base.invoke_in_world(world, constant_fields, T)
+    if !isempty(names)
+        for (name, value) in zip(names, constants)
+            push!(leaves, (arg, offset + Int(fieldoffset(T, Base.fieldindex(T, name))), Int(value)))
+        end
+    elseif isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr)
+        for i in 1:fieldcount(T)
+            _constant_leaves!(leaves, constants, fieldtype(T, i), arg, offset + Int(fieldoffset(T, i)), world)
+        end
     end
     return leaves
 end
