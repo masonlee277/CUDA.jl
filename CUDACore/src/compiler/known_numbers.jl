@@ -341,11 +341,13 @@ function put_known_numbers!(changed, found::KnownNumbers, n, words, differ)
     while true
         size = length(choices) + length(truth)
         for i in f.instructions
-            isempty(i.guard) && length(i.results) == 1 && has_one_value(f, only(i.results)) || continue
+            isempty(i.guard) && length(i.results) == 1 || continue
             r = only(i.results)
             if root(i.opcode) == "selp" && haskey(truth, i.operands[3])
                 chosen = choices[i.line] = i.operands[truth[i.operands[3]] ? 1 : 2]
-                haskey(value, chosen) && is_word(r) && (value[r] = value[chosen]; push!(known, r))
+                haskey(value, chosen) && is_word(r) && has_one_value(f, r) && (value[r] = value[chosen]; push!(known, r))
+            elseif !has_one_value(f, r)
+                continue
             elseif i.opcode in ("and.pred", "or.pred") && !haskey(truth, r)
                 decides = i.opcode == "or.pred"
                 any(o -> get(truth, o, !decides) == decides, i.operands) && (truth[r] = decides)
@@ -470,7 +472,8 @@ has_fields(::Type{T}) where {T} = isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <
     constant_numbers(T) ? key_of_numbers(x) : has_fields(T) ? _combine_fields(number_key, x) : UInt64(0)
 @inline key_of_numbers(x::Float32) = UInt64(reinterpret(UInt32, x)) + 1
 @inline key_of_numbers(x::T) where {T} = has_fields(T) ? _combine_fields(key_of_numbers, x) : UInt64(0)
-@inline add_key(a, b) = (h = (UInt64(a) ⊻ UInt64(b)) * 0x9e3779b97f4a7c15; h ⊻ (h >> 32))
+# (not the same for `b` and `a`: parameters that change places are others)
+@inline add_key(a, b) = (h = (bitrotate(UInt64(a), 5) ⊻ UInt64(b)) * 0x9e3779b97f4a7c15; h ⊻ (h >> 32))
 
 # the numbers that belong to such a hash, in the order of `number_leaves!`
 const values_of_numbers = Dict{UInt64,Vector{UInt32}}()
