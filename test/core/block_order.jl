@@ -73,6 +73,8 @@ levels_of(order::GroupOrder, z) = (first = z * order.layers; first:first+min(ord
         @test grid[1:2] == (24, 96)
         @test reduce(vcat, levels_of(order, UInt32(z)) for z in 0:grid[3]-1) == 0:Z-1
     end
+    # the proof is only for as many levels as a launch can have groups. (The launch says what is wrong)
+    @test order_blocks(CUDACore.GOES_UP_COLUMNS, CuDim3(2, 2, 65536), CuDim3(32, 8, 1)) == ((2, 2, 65536), IN_ORDER)
     # a kernel that nobody asks for more keeps to one level
     @test levels_of(IN_ORDER, UInt32(17)) == 17:17
 
