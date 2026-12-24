@@ -1,6 +1,6 @@
 using CUDA, GPUCompiler
 using CUDACore: CUDACore, CuDim3, GOES_UP_COLUMNS, GroupOrder, HostKernel, IN_ORDER, LEVELS_OF_A_BLOCK, OPEN_PAGES, REUSED_L2, band_rows,
-                in_bands, in_columns, levels_of_a_block, order_blocks, pages_of_a_level, with_next_limit
+                in_bands, in_columns, levels_of_a_block, order_blocks, instructions_of, pages_of_a_level, with_next_limit
 
 # where a block computes, as a kernel gets it from a compiler pass
 @inline function place_of_block(order::GroupOrder, y::UInt32, z::UInt32)
@@ -151,13 +151,36 @@ end
                                                      CUDACore._compiler_config(nothing; arch=CUDACore.SMVersion("90"), options...))
     code = ".visible .entry f(\n\t.param .u64 a\n)\n.maxnreg 64\n{\n\tret;\n}"
     log(bytes) = "ptxas info    : Function properties for f\n    $bytes bytes stack frame, $bytes bytes spill stores, $bytes bytes spill loads\n"
-    @test with_next_limit(job_with(), code, log(0)) === nothing
-    @test with_next_limit(job_with(), code, log(16)) === nothing
+    # as little of a cubin as `instructions_of` reads: names of three sections, one of them with code, and one that is almost called so
+    function cubin(instructions)
+        names = "\0.text.f\0.shstrtab\0.nv.text.g\0"; bytes = zeros(UInt8, 64 + length(names) + 3 * 64); at = 64 + length(names)
+        put(x, at) = (bytes[at+1:at+sizeof(x)] .= reinterpret(UInt8, [htol(x)]))
+        bytes[65:at] .= codeunits(names); put(UInt64(at), 0x28); put(UInt16(64), 0x3a); put(UInt16(3), 0x3c); put(UInt16(1), 0x3e)
+        for (n, (name, offset, size)) in enumerate(((1, 0, 16 * instructions), (9, 64, length(names)), (19, 0, 16 * 5000)))
+            put(UInt32(name), at + 64 * (n - 1)); put(UInt64(offset), at + 64 * (n - 1) + 0x18); put(UInt64(size), at + 64 * (n - 1) + 0x20)
+        end
+        return bytes
+    end
+    @test instructions_of(cubin(0)) == 0 && instructions_of(cubin(1234)) == 1234
+    small() = cubin(500)
+    next(job, code, bytes; of=small) = with_next_limit(job, code, log(bytes), of)
+
+    @test next(job_with(), code, 0) === nothing
+    @test next(job_with(), code, 16; of=() -> error("16 bytes are little in any kernel")) === nothing
     # the next limit, and none after the last
     limited(n) = replace(code, ".maxnreg 64" => ".maxnreg $n")
-    @test [with_next_limit(job_with(), limited(n), log(24)) for n in (48, 64, 80, 88, 96)] == [limited(n) for n in (80, 80, 96, 96, 128)]
-    @test with_next_limit(job_with(), limited(128), log(24)) == replace(code, ".maxnreg 64" => "")
+    @test [next(job_with(), limited(n), 24) for n in (48, 64, 80, 88, 96)] == [limited(n) for n in (80, 80, 96, 96, 128)]
+    @test next(job_with(), limited(128), 24) == replace(code, ".maxnreg 64" => "")
+    # 188 bytes are 47 numbers, which take 94 instructions: 1 % of 9,400
+    @test next(job_with(), code, 188; of=() -> cubin(9400)) === nothing
+    @test next(job_with(), code, 188; of=() -> cubin(9399)) == limited(80)
     # not one that the launch asked for, and nothing to take back without one
-    @test with_next_limit(job_with(maxregs=64), code, log(24)) === nothing
-    @test with_next_limit(job_with(), replace(code, ".maxnreg 64" => ""), log(24)) === nothing
+    @test next(job_with(maxregs=64), code, 24) === nothing
+    @test next(job_with(), replace(code, ".maxnreg 64" => ""), 24) === nothing
+
+    # a real cubin
+    job = job_with(); ptx = replace(code, ".visible" => ".version 8.0\n.target sm_90\n.address_size 64\n.visible", ".maxnreg 64\n" => "")
+    file = CUDACore.run_ptxas(job, ptx, String[])
+    @test 0 < instructions_of(read(file)) < 100
+    rm(file)
 end

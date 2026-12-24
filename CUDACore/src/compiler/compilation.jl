@@ -738,21 +738,37 @@ end
 end
 
 # A compiler pass can ask for a limit of registers, so that more threads fit. It can't know what `ptxas` then has to
-# spill: with more bytes than this for a thread, the kernel gets the next one of these limits, and none after the last.
+# spill. If that isn't little, the kernel gets the next one of these limits, and none after the last. It is little if a
+# thread spills at most so many bytes, or if storing and loading them again is at most this part of the instructions.
 # (Each of them is a step at which one more or one fewer group of 256 threads fits. Without a limit, `ptxas` takes registers
 # that it doesn't need: a kernel with 157 had nothing to spill with 112.)
-const MOST_BYTES_FOR_A_LIMIT = 16
+const FEW_BYTES_FOR_A_LIMIT = 16
+const SMALL_PART_OF_A_KERNEL = 0.01
 const NEXT_LIMITS = (80, 96, 128)
 
-# The PTX code with the next limit of registers, if the one that a pass asked for spills. `nothing` if it can stay
-function with_next_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString)
+spills_little(bytes::Int, instructions::Int) =
+    bytes <= FEW_BYTES_FOR_A_LIMIT || 2 * cld(bytes, 4) <= SMALL_PART_OF_A_KERNEL * instructions
+
+# The PTX code with the next limit of registers, if the one that a pass asked for spills too much. `nothing` if it can
+# stay. `cubin()` is what `ptxas` has made of the code.
+function with_next_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString, cubin)
     job.config.target.maxregs === nothing || return nothing     # (the launch asked for it)
     limit = match(r"\.maxnreg\s+(\d+)", asm)
     limit === nothing && return nothing
-    spilled = [parse(Int, m[1]) for m in eachmatch(r"(\d+) bytes spill (?:stores|loads)", log)]
-    maximum(spilled; init=0) > MOST_BYTES_FOR_A_LIMIT || return nothing
+    spilled = maximum(parse(Int, m[1]) for m in eachmatch(r"(\d+) bytes spill (?:stores|loads)", log); init=0)
+    (spilled <= FEW_BYTES_FOR_A_LIMIT || spills_little(spilled, instructions_of(cubin()))) && return nothing
     next = findfirst(>(parse(Int, limit[1])), NEXT_LIMITS)
     return replace(asm, r"\.maxnreg\s+\d+" => next === nothing ? "" : ".maxnreg $(NEXT_LIMITS[next])")
+end
+
+# The number of instructions in a cubin: an ELF file, in which each of them takes 16 bytes of a section `.text.<name>`
+function instructions_of(cubin::Vector{UInt8})
+    word(T, at) = ltoh(only(reinterpret(T, cubin[at+1:at+sizeof(T)])))
+    sections, size, count, names = word(UInt64, 0x28), word(UInt16, 0x3a), word(UInt16, 0x3c), word(UInt16, 0x3e)
+    offset(n) = Int(sections) + n * Int(size)
+    strings = Int(word(UInt64, offset(names) + 0x18))
+    is_code(n) = (at = strings + Int(word(UInt32, offset(n))); cubin[at+1:at+6] == codeunits(".text."))
+    return sum(n -> Int(word(UInt64, offset(n) + 0x20)) ÷ 16, Iterators.filter(is_code, 0:Int(count)-1); init=0)
 end
 
 # run `ptxas` on PTX code. returns the file with the machine code.
@@ -795,7 +811,7 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
         @debug "PTX compiler log:\n" * log _group=:CUDA
     end
     rm(ptx_input)
-    with_more = with_next_limit(job, asm, log)
+    with_more = with_next_limit(job, asm, log, () -> read(ptxas_output))
     if with_more !== nothing
         rm(ptxas_output; force=true)
         return run_ptxas(job, with_more, options)
