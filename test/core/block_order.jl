@@ -150,9 +150,9 @@ end
     code = ".visible .entry f(\n\t.param .u64 a\n)\n.maxnreg 64\n{\n\tret;\n}"
     log(bytes) = "ptxas info    : Function properties for f\n    $bytes bytes stack frame, $bytes bytes spill stores, $bytes bytes spill loads\n"
     @test without_costly_limit(job_with(), code, log(0)) === nothing
-    @test without_costly_limit(job_with(), code, log(16)) === nothing
-    @test without_costly_limit(job_with(), code, log(24)) == replace(code, ".maxnreg 64" => "")
+    @test without_costly_limit(job_with(), code, log(24)) === nothing
+    @test without_costly_limit(job_with(), code, log(28)) == replace(code, ".maxnreg 64" => "")
     # not one that the launch asked for, and nothing to take back without one
-    @test without_costly_limit(job_with(maxregs=64), code, log(24)) === nothing
-    @test without_costly_limit(job_with(), replace(code, ".maxnreg 64" => ""), log(24)) === nothing
+    @test without_costly_limit(job_with(maxregs=64), code, log(28)) === nothing
+    @test without_costly_limit(job_with(), replace(code, ".maxnreg 64" => ""), log(28)) === nothing
 end

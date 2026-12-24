@@ -739,7 +739,8 @@ end
 
 # A compiler pass can ask for a limit of registers, so that more threads fit. It can't know what `ptxas` then has to
 # spill: with more bytes than this for a thread, it assembles the kernel without the limit.
-const MOST_BYTES_FOR_A_LIMIT = 16
+# (Of 45 kernels of a storm, those with a limit of 64 spill 0 to 16 bytes or 56 and more.)
+const MOST_BYTES_FOR_A_LIMIT = 24
 
 # The PTX code without the limit of registers that a pass asked for, if that spills. `nothing` if it can stay
 function without_costly_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString)
