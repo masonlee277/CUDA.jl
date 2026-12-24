@@ -130,7 +130,7 @@ sum_of(a, b, c) = (@inbounds c[threadIdx().x] = a[threadIdx().x] + b[threadIdx()
 says_so(a) = (CUDA.@cuprintln("here"); return)
 
 # the edges of a graph as pairs of the numbers of its operations, and what is known about it
-function edges_needed(f)
+function edges_needed(f; run=true)
     graph = capture(f; needed_edges=true)
     from, to, _ = edges_of(graph)
     all = nodes(graph)
@@ -138,7 +138,7 @@ function edges_needed(f)
     number = Dict(node.handle => n for (n, node) in enumerate(all))
     edges = sort!([number[i] => number[j] for (i, j) in zip(from, to)])
     @test length(edges) == graph.report.edges && length(all) == graph.report.operations
-    launch(instantiate(graph))
+    run && launch(instantiate(graph))
     return edges, graph
 end
 
@@ -170,8 +170,9 @@ end
     edges, graph = edges_needed(() -> (start(double, a); start(says_so, b); start(double, c)))
     @test edges == [1 => 2, 2 => 3] && length(graph.report.unknown) == 1
     by_pointer(p) = (unsafe_store!(p, 1f0, threadIdx().x); return)
-    not_managed = CuPtr{Float32}(UInt(pointer(a)) + 2^45)
-    @test needed(() -> (start(double, a); CUDA.@cuda(threads=32, by_pointer(not_managed)); start(double, c))) == [1 => 2, 2 => 3]
+    nowhere = CuPtr{Float32}(UInt(pointer(a)) + 2^45)           # (so a GPU mustn't run it)
+    edges, graph = edges_needed(() -> (start(double, a); CUDA.@cuda(threads=32, by_pointer(nowhere)); start(double, c)); run=false)
+    @test edges == [1 => 2, 2 => 3] && length(graph.report.unknown) == 1
 
     # nobody else gets it
     @test length(edges_of(capture(() -> (start(double, a); start(double, b))))[1]) == 1
