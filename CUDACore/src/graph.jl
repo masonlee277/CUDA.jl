@@ -201,9 +201,12 @@ mutable struct CuGraph
     edges::Union{Nothing,Vector{Tuple{Int,Int}}}
     report::Any
 
+    # whether one of its kernels sets the size of another one (see `launch_for_entries`)
+    sets_sizes::Bool
+
     global function Base.unsafe_wrap(::Type{CuGraph}, handle::CUgraph; ctx::CuContext,
                                      own::Bool=false)
-        obj = new(handle, ctx, Base.IdSet{Managed}(), ReentrantLock(), own, nothing, nothing)
+        obj = new(handle, ctx, Base.IdSet{Managed}(), ReentrantLock(), own, nothing, nothing, false)
         own && resource_finalizer(obj)
         return obj
     end
@@ -571,6 +574,7 @@ function capture_on(f, stream::CuStream, ctx::CuContext, graph::Union{Nothing,Cu
                 graph = unsafe_wrap(CuGraph, handle[]; ctx, own=true)
             end
             adopt!(graph, capture)
+            graph.sets_sizes |= scope.sets_sizes
             needed_edges && leave_out_edges!(graph, scope.launches)
             return graph, frontier
         finally
@@ -802,6 +806,9 @@ mutable struct CuGraphExec
 
     # the edges of the graph, if some were left out (see `leave_out_edges!`)
     const edges::Union{Nothing,Vector{Tuple{Int,Int}}}
+
+    # the driver doesn't update such a graph (see `launch_for_entries`)
+    const sets_sizes::Bool
 end
 
 Base.unsafe_convert(::Type{CUgraphExec}, exec::CuGraphExec) = exec.handle
@@ -863,8 +870,10 @@ function instantiate_locked(graph::CuGraph, flags)
     memory = lease_memory(graph)
     exec = CuGraphExec(handle_ref[], graph.ctx, ReentrantLock(), WeakRef(graph), memory,
                        Dict{CUgraphNode,Vector{Managed}}(), locking_order(memory),
-                       allocations, nothing, 0, graph.edges)
+                       allocations, nothing, 0, graph.edges, graph.sets_sizes)
     resource_finalizer(exec)
+    # (the driver asks for this)
+    graph.sets_sizes && upload(exec)
     return exec
 end
 
@@ -983,6 +992,10 @@ Returns whether the update succeeded. Unless `throw_error` is false, an error is
 the update failed.
 """
 function update(exec::CuGraphExec, graph::CuGraph; throw_error::Bool=true)
+    if exec.sets_sizes || graph.sets_sizes
+        throw_error && error("Could not update the executable graph: a kernel sets the size of a launch")
+        return false
+    end
     if exec.edges != graph.edges
         # (the driver only promises to notice other edges in some cases)
         throw_error && error("Could not update the executable graph: other operations have to wait for each other")

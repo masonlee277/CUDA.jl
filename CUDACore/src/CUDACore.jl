@@ -146,6 +146,7 @@ include("padded_array.jl")
 # graphs & green contexts
 include("graph.jl")
 include("graph_edges.jl")
+include("graph_sizes.jl")
 include("green_context.jl")
 
 # array implementation
