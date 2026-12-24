@@ -110,10 +110,13 @@ mutable struct CaptureScope
     const participants_lock::Threads.SpinLock
     # serializes submissions, see `capture_submission`
     const lock::ReentrantLock
+    # the kernels that were launched, in the order of their submission, if somebody wants
+    # to know (see `record_launch!`)
+    const launches::Union{Nothing,Vector{Any}}
 
-    function CaptureScope(stream::CuStream, ctx::CuContext)
+    function CaptureScope(stream::CuStream, ctx::CuContext; record_launches::Bool=false)
         scope = new(SCOPE_OPEN, stream, ctx, current_task(), Base.IdSet{Task}(),
-                    Threads.SpinLock(), ReentrantLock())
+                    Threads.SpinLock(), ReentrantLock(), record_launches ? Any[] : nothing)
         Threads.atomic_add!(capture_scopes, 1)
         finalizer(scope) do _
             Threads.atomic_sub!(capture_scopes, 1)

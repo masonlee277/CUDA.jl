@@ -132,6 +132,7 @@ end
 
 # compiler implementation
 include("compiler/group_order.jl")
+include("compiler/accesses.jl")
 include("compiler/compilation.jl")
 include("compiler/host_aliased_arg.jl")  # used by generated functions in the next file
 include("compiler/execution.jl")
@@ -143,6 +144,7 @@ include("padded_array.jl")
 
 # graphs & green contexts
 include("graph.jl")
+include("graph_edges.jl")
 include("green_context.jl")
 
 # array implementation

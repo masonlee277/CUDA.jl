@@ -355,13 +355,15 @@ mutable struct CUDACompilerResults
     param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
     # what a launch needs to know to order the blocks, see `order_blocks`
     levels_in_use::UInt32
+    # what `needed_edges!` needs to know to leave out edges of a graph
+    accesses::ArgumentAccesses
 
     # session-local kernel handles and their state, linear-scanned by context; usually holds
     # a single entry
     kernels::Vector{Tuple{CuContext,CuFunction,KernelState}}
 
     CUDACompilerResults() = new(nothing, nothing, GPUCompiler.Relocations(),
-                                GPUCompiler.ExceptionSite[], nothing, 0,
+                                GPUCompiler.ExceptionSite[], nothing, 0, "it hasn't been compiled",
                                 Tuple{CuContext,CuFunction,KernelState}[])
 end
 
@@ -631,7 +633,7 @@ function compile(@nospecialize(job::CompilerJob))
     ptx = emit_ptx(job)
     image = assemble(job, ptx.asm, ptx.needs_cudadevrt)
     return (; image, ptx.entry, ptx.relocations, ptx.exception_sites, ptx.param_spill,
-              ptx.levels_in_use)
+              ptx.levels_in_use, ptx.accesses)
 end
 
 const PTXResult = @NamedTuple{asm::String, entry::String,
@@ -639,6 +641,7 @@ const PTXResult = @NamedTuple{asm::String, entry::String,
                               exception_sites::Vector{GPUCompiler.ExceptionSite},
                               param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan},
                               levels_in_use::UInt32,
+                              accesses::ArgumentAccesses,
                               needs_cudadevrt::Bool}
 
 # functions that `ptxas` provides, so that they don't have to be linked
@@ -681,8 +684,11 @@ function emit_ptx(@nospecialize(job::CompilerJob))
             end
         end
 
+        # (a launch copies arguments to memory that don't fit in the parameters)
+        accesses = meta.param_spill === nothing || isempty(meta.param_spill.spilled) ?
+                   argument_accesses(job, meta.entry) : "some of its arguments are in memory"
         PTXResult((asm, meta.entry.name, relocs, meta.exception_sites,
-                   meta.param_spill, levels_in_use(ir), needs_cudadevrt))
+                   meta.param_spill, levels_in_use(ir), accesses, needs_cudadevrt))
     end
     try
         # (calls in another world aren't inferred)
@@ -1062,6 +1068,7 @@ end
         res.param_spill = plan === nothing || isempty(plan.spilled) ? nothing : plan
         res.param_spill === nothing || log_param_spill(job, res.param_spill)
         res.levels_in_use = ptx.levels_in_use
+        res.accesses = ptx.accesses
         res.image = image
         cache === nothing || cache.store(job, res)
         return res

@@ -69,7 +69,7 @@ export unsafe_cached_load
                                     ::Val{align}=Val(1)) where {T,align}
     if isbitstype(T) && sizeof(T) in (4, 8, 16) && align >= sizeof(T)
         q = p + (Int(i)-1) * aligned_sizeof(T)
-        reinterpret_bits(T, ldg_bits(Val(sizeof(T)), UInt64(UInt(q))))
+        reinterpret_bits(T, ldg_bits(Val(sizeof(T)), reinterpret(GlobalAddress, q)))
     elseif isbitstype(T) && sizeof(T) > 0
         pointerref_ldg(p, Int(i), Val(align))
     else
@@ -77,29 +77,35 @@ export unsafe_cached_load
     end
 end
 
+# The assembly gets a pointer and not its number. Otherwise LLVM calculates the address as a whole number, and nobody can
+# tell anymore to which array it belongs (see `GPUCompiler.ArgumentPointers`).
+const GlobalAddress = LLVMPtr{UInt8,AS.Global}
+const GLOBAL_ADDRESS = VERSION >= v"1.12-" ? "ptr addrspace(1)" : "i8 addrspace(1)*"
+
 # Mark all inline PTX `ld.global.nc` helpers `nounwind memory(read)` so
 # `ArgumentAliasScopesPass` (`may_write`) never treats them as mutating argument memory.
-@device_function ldg_bits(::Val{4}, addr::UInt64) = Base.llvmcall(("""
-    define i32 @entry(i64 %0) #0 {
-        %v = call i32 asm "ld.global.nc.b32 \$0, [\$1];", "=r,l"(i64 %0) #1
+@eval begin
+@device_function ldg_bits(::Val{4}, addr::GlobalAddress) = Base.llvmcall(($("""
+    define i32 @entry($GLOBAL_ADDRESS %0) #0 {
+        %v = call i32 asm "ld.global.nc.b32 \$0, [\$1];", "=r,l"($GLOBAL_ADDRESS %0) #1
         ret i32 %v
     }
     attributes #0 = { alwaysinline nounwind }
     attributes #1 = { nounwind memory(read) }
-""", "entry"), UInt32, Tuple{UInt64}, addr)
+"""), "entry"), UInt32, Tuple{GlobalAddress}, addr)
 
-@device_function ldg_bits(::Val{8}, addr::UInt64) = Base.llvmcall(("""
-    define i64 @entry(i64 %0) #0 {
-        %v = call i64 asm "ld.global.nc.b64 \$0, [\$1];", "=l,l"(i64 %0) #1
+@device_function ldg_bits(::Val{8}, addr::GlobalAddress) = Base.llvmcall(($("""
+    define i64 @entry($GLOBAL_ADDRESS %0) #0 {
+        %v = call i64 asm "ld.global.nc.b64 \$0, [\$1];", "=l,l"($GLOBAL_ADDRESS %0) #1
         ret i64 %v
     }
     attributes #0 = { alwaysinline nounwind }
     attributes #1 = { nounwind memory(read) }
-""", "entry"), UInt64, Tuple{UInt64}, addr)
+"""), "entry"), UInt64, Tuple{GlobalAddress}, addr)
 
-@device_function ldg_bits(::Val{16}, addr::UInt64) = Base.llvmcall(("""
-    define <2 x i64> @entry(i64 %0) #0 {
-        %v = call { i64, i64 } asm "ld.global.nc.v2.b64 {\$0, \$1}, [\$2];", "=l,=l,l"(i64 %0) #1
+@device_function ldg_bits(::Val{16}, addr::GlobalAddress) = Base.llvmcall(($("""
+    define <2 x i64> @entry($GLOBAL_ADDRESS %0) #0 {
+        %v = call { i64, i64 } asm "ld.global.nc.v2.b64 {\$0, \$1}, [\$2];", "=l,=l,l"($GLOBAL_ADDRESS %0) #1
         %a = extractvalue { i64, i64 } %v, 0
         %b = extractvalue { i64, i64 } %v, 1
         %r0 = insertelement <2 x i64> poison, i64 %a, i32 0
@@ -108,7 +114,8 @@ end
     }
     attributes #0 = { alwaysinline nounwind }
     attributes #1 = { nounwind memory(read) }
-""", "entry"), NTuple{2,VecElement{UInt64}}, Tuple{UInt64}, addr)
+"""), "entry"), NTuple{2,VecElement{UInt64}}, Tuple{GlobalAddress}, addr)
+end
 
 # NOTE: fall back to normal unsafe_load for unsupported types
 unsafe_cached_load(p::LLVMPtr, i::Integer=1, align::Val=Val(1)) =
@@ -143,25 +150,26 @@ unsafe_cached_load(p::LLVMPtr, i::Integer=1, align::Val=Val(1)) =
         attributes #1 = { readnone nounwind }""", "entry"),
     UInt64, Tuple{})
 
-@device_function ld_evict_bits(::Val{4}, addr::UInt64, policy::UInt64) = Base.llvmcall(
-    ("""define i32 @entry(i64 %0, i64 %1) #0 {
-            %v = call i32 asm sideeffect "ld.global.L2::cache_hint.b32 \$0, [\$1], \$2;", "=r,l,l"(i64 %0, i64 %1)
+@eval begin
+@device_function ld_evict_bits(::Val{4}, addr::GlobalAddress, policy::UInt64) = Base.llvmcall(
+    ($("""define i32 @entry($GLOBAL_ADDRESS %0, i64 %1) #0 {
+            %v = call i32 asm sideeffect "ld.global.L2::cache_hint.b32 \$0, [\$1], \$2;", "=r,l,l"($GLOBAL_ADDRESS %0, i64 %1)
             ret i32 %v
         }
-        attributes #0 = { alwaysinline readonly }""", "entry"),
-    UInt32, Tuple{UInt64,UInt64}, addr, policy)
+        attributes #0 = { alwaysinline readonly }"""), "entry"),
+    UInt32, Tuple{GlobalAddress,UInt64}, addr, policy)
 
-@device_function ld_evict_bits(::Val{8}, addr::UInt64, policy::UInt64) = Base.llvmcall(
-    ("""define i64 @entry(i64 %0, i64 %1) #0 {
-            %v = call i64 asm sideeffect "ld.global.L2::cache_hint.b64 \$0, [\$1], \$2;", "=l,l,l"(i64 %0, i64 %1)
+@device_function ld_evict_bits(::Val{8}, addr::GlobalAddress, policy::UInt64) = Base.llvmcall(
+    ($("""define i64 @entry($GLOBAL_ADDRESS %0, i64 %1) #0 {
+            %v = call i64 asm sideeffect "ld.global.L2::cache_hint.b64 \$0, [\$1], \$2;", "=l,l,l"($GLOBAL_ADDRESS %0, i64 %1)
             ret i64 %v
         }
-        attributes #0 = { alwaysinline readonly }""", "entry"),
-    UInt64, Tuple{UInt64,UInt64}, addr, policy)
+        attributes #0 = { alwaysinline readonly }"""), "entry"),
+    UInt64, Tuple{GlobalAddress,UInt64}, addr, policy)
 
-@device_function ld_evict_bits(::Val{16}, addr::UInt64, policy::UInt64) = Base.llvmcall(
-    ("""define <4 x i32> @entry(i64 %0, i64 %1) #0 {
-            %v = call { i32, i32, i32, i32 } asm sideeffect "ld.global.L2::cache_hint.v4.b32 {\$0, \$1, \$2, \$3}, [\$4], \$5;", "=r,=r,=r,=r,l,l"(i64 %0, i64 %1)
+@device_function ld_evict_bits(::Val{16}, addr::GlobalAddress, policy::UInt64) = Base.llvmcall(
+    ($("""define <4 x i32> @entry($GLOBAL_ADDRESS %0, i64 %1) #0 {
+            %v = call { i32, i32, i32, i32 } asm sideeffect "ld.global.L2::cache_hint.v4.b32 {\$0, \$1, \$2, \$3}, [\$4], \$5;", "=r,=r,=r,=r,l,l"($GLOBAL_ADDRESS %0, i64 %1)
             %a = extractvalue { i32, i32, i32, i32 } %v, 0
             %b = extractvalue { i32, i32, i32, i32 } %v, 1
             %c = extractvalue { i32, i32, i32, i32 } %v, 2
@@ -172,19 +180,19 @@ unsafe_cached_load(p::LLVMPtr, i::Integer=1, align::Val=Val(1)) =
             %r = insertelement <4 x i32> %r2, i32 %d, i32 3
             ret <4 x i32> %r
         }
-        attributes #0 = { alwaysinline readonly }""", "entry"),
-    NTuple{4,VecElement{UInt32}}, Tuple{UInt64,UInt64}, addr, policy)
+        attributes #0 = { alwaysinline readonly }"""), "entry"),
+    NTuple{4,VecElement{UInt32}}, Tuple{GlobalAddress,UInt64}, addr, policy)
 
-@device_function ldg_evict_bits(::Val{4}, addr::UInt64, policy::UInt64) = Base.llvmcall(
-    """%v = call i32 asm "ld.global.nc.L2::cache_hint.b32 \$0, [\$1], \$2;", "=r,l,l"(i64 %0, i64 %1)
-       ret i32 %v""", UInt32, Tuple{UInt64,UInt64}, addr, policy)
+@device_function ldg_evict_bits(::Val{4}, addr::GlobalAddress, policy::UInt64) = Base.llvmcall(
+    $("""%v = call i32 asm "ld.global.nc.L2::cache_hint.b32 \$0, [\$1], \$2;", "=r,l,l"($GLOBAL_ADDRESS %0, i64 %1)
+       ret i32 %v"""), UInt32, Tuple{GlobalAddress,UInt64}, addr, policy)
 
-@device_function ldg_evict_bits(::Val{8}, addr::UInt64, policy::UInt64) = Base.llvmcall(
-    """%v = call i64 asm "ld.global.nc.L2::cache_hint.b64 \$0, [\$1], \$2;", "=l,l,l"(i64 %0, i64 %1)
-       ret i64 %v""", UInt64, Tuple{UInt64,UInt64}, addr, policy)
+@device_function ldg_evict_bits(::Val{8}, addr::GlobalAddress, policy::UInt64) = Base.llvmcall(
+    $("""%v = call i64 asm "ld.global.nc.L2::cache_hint.b64 \$0, [\$1], \$2;", "=l,l,l"($GLOBAL_ADDRESS %0, i64 %1)
+       ret i64 %v"""), UInt64, Tuple{GlobalAddress,UInt64}, addr, policy)
 
-@device_function ldg_evict_bits(::Val{16}, addr::UInt64, policy::UInt64) = Base.llvmcall(
-    """%v = call { i32, i32, i32, i32 } asm "ld.global.nc.L2::cache_hint.v4.b32 {\$0, \$1, \$2, \$3}, [\$4], \$5;", "=r,=r,=r,=r,l,l"(i64 %0, i64 %1)
+@device_function ldg_evict_bits(::Val{16}, addr::GlobalAddress, policy::UInt64) = Base.llvmcall(
+    $("""%v = call { i32, i32, i32, i32 } asm "ld.global.nc.L2::cache_hint.v4.b32 {\$0, \$1, \$2, \$3}, [\$4], \$5;", "=r,=r,=r,=r,l,l"($GLOBAL_ADDRESS %0, i64 %1)
        %a = extractvalue { i32, i32, i32, i32 } %v, 0
        %b = extractvalue { i32, i32, i32, i32 } %v, 1
        %c = extractvalue { i32, i32, i32, i32 } %v, 2
@@ -193,23 +201,24 @@ unsafe_cached_load(p::LLVMPtr, i::Integer=1, align::Val=Val(1)) =
        %r1 = insertelement <4 x i32> %r0, i32 %b, i32 1
        %r2 = insertelement <4 x i32> %r1, i32 %c, i32 2
        %r = insertelement <4 x i32> %r2, i32 %d, i32 3
-       ret <4 x i32> %r""", NTuple{4,VecElement{UInt32}}, Tuple{UInt64,UInt64}, addr, policy)
+       ret <4 x i32> %r"""), NTuple{4,VecElement{UInt32}}, Tuple{GlobalAddress,UInt64}, addr, policy)
 
-@device_function st_evict_bits!(::Val{4}, addr::UInt64, val::UInt32, policy::UInt64) = Base.llvmcall(
-    """call void asm sideeffect "st.global.L2::cache_hint.b32 [\$0], \$1, \$2;", "l,r,l,~{memory}"(i64 %0, i32 %1, i64 %2)
-       ret void""", Cvoid, Tuple{UInt64,UInt32,UInt64}, addr, val, policy)
+@device_function st_evict_bits!(::Val{4}, addr::GlobalAddress, val::UInt32, policy::UInt64) = Base.llvmcall(
+    $("""call void asm sideeffect "st.global.L2::cache_hint.b32 [\$0], \$1, \$2;", "l,r,l,~{memory}"($GLOBAL_ADDRESS %0, i32 %1, i64 %2)
+       ret void"""), Cvoid, Tuple{GlobalAddress,UInt32,UInt64}, addr, val, policy)
 
-@device_function st_evict_bits!(::Val{8}, addr::UInt64, val::UInt64, policy::UInt64) = Base.llvmcall(
-    """call void asm sideeffect "st.global.L2::cache_hint.b64 [\$0], \$1, \$2;", "l,l,l,~{memory}"(i64 %0, i64 %1, i64 %2)
-       ret void""", Cvoid, Tuple{UInt64,UInt64,UInt64}, addr, val, policy)
+@device_function st_evict_bits!(::Val{8}, addr::GlobalAddress, val::UInt64, policy::UInt64) = Base.llvmcall(
+    $("""call void asm sideeffect "st.global.L2::cache_hint.b64 [\$0], \$1, \$2;", "l,l,l,~{memory}"($GLOBAL_ADDRESS %0, i64 %1, i64 %2)
+       ret void"""), Cvoid, Tuple{GlobalAddress,UInt64,UInt64}, addr, val, policy)
 
-@device_function st_evict_bits!(::Val{16}, addr::UInt64, val::NTuple{4,VecElement{UInt32}}, policy::UInt64) = Base.llvmcall(
-    """%v0 = extractelement <4 x i32> %1, i32 0
+@device_function st_evict_bits!(::Val{16}, addr::GlobalAddress, val::NTuple{4,VecElement{UInt32}}, policy::UInt64) = Base.llvmcall(
+    $("""%v0 = extractelement <4 x i32> %1, i32 0
        %v1 = extractelement <4 x i32> %1, i32 1
        %v2 = extractelement <4 x i32> %1, i32 2
        %v3 = extractelement <4 x i32> %1, i32 3
-       call void asm sideeffect "st.global.L2::cache_hint.v4.b32 [\$0], {\$1, \$2, \$3, \$4}, \$5;", "l,r,r,r,r,l,~{memory}"(i64 %0, i32 %v0, i32 %v1, i32 %v2, i32 %v3, i64 %2)
-       ret void""", Cvoid, Tuple{UInt64,NTuple{4,VecElement{UInt32}},UInt64}, addr, val, policy)
+       call void asm sideeffect "st.global.L2::cache_hint.v4.b32 [\$0], {\$1, \$2, \$3, \$4}, \$5;", "l,r,r,r,r,l,~{memory}"($GLOBAL_ADDRESS %0, i32 %v0, i32 %v1, i32 %v2, i32 %v3, i64 %2)
+       ret void"""), Cvoid, Tuple{GlobalAddress,NTuple{4,VecElement{UInt32}},UInt64}, addr, val, policy)
+end
 
 @inline evict_bits_type(::Val{4}) = UInt32
 @inline evict_bits_type(::Val{8}) = UInt64
@@ -219,7 +228,7 @@ unsafe_cached_load(p::LLVMPtr, i::Integer=1, align::Val=Val(1)) =
                                         ::Val{align}=Val(1)) where {T,align}
     if has_l2_eviction_hints() && isbitstype(T) && sizeof(T) in (4, 8, 16) && align >= sizeof(T)
         q = p + (Int(i) - 1) * aligned_sizeof(T)
-        return reinterpret_bits(T, ld_evict_bits(Val(sizeof(T)), UInt64(UInt(q)), l2_policy_evict_last()))
+        return reinterpret_bits(T, ld_evict_bits(Val(sizeof(T)), reinterpret(GlobalAddress, q), l2_policy_evict_last()))
     end
     return unsafe_load(p, i, Val(align))
 end
@@ -229,7 +238,7 @@ end
                                                ::Val{align}=Val(1)) where {T,align}
     if has_l2_eviction_hints() && isbitstype(T) && sizeof(T) in (4, 8, 16) && align >= sizeof(T)
         q = p + (Int(i) - 1) * aligned_sizeof(T)
-        return reinterpret_bits(T, ldg_evict_bits(Val(sizeof(T)), UInt64(UInt(q)), l2_policy_evict_last()))
+        return reinterpret_bits(T, ldg_evict_bits(Val(sizeof(T)), reinterpret(GlobalAddress, q), l2_policy_evict_last()))
     end
     return unsafe_cached_load(p, i, Val(align))
 end
@@ -239,7 +248,7 @@ end
                                          ::Val{align}=Val(1)) where {T,align}
     if has_l2_eviction_hints() && isbitstype(T) && sizeof(T) in (4, 8, 16) && align >= sizeof(T)
         q = p + (Int(i) - 1) * aligned_sizeof(T)
-        return reinterpret_bits(T, ld_evict_bits(Val(sizeof(T)), UInt64(UInt(q)), l2_policy_evict_first()))
+        return reinterpret_bits(T, ld_evict_bits(Val(sizeof(T)), reinterpret(GlobalAddress, q), l2_policy_evict_first()))
     end
     return unsafe_load(p, i, Val(align))
 end
@@ -250,7 +259,7 @@ end
     if has_l2_eviction_hints() && isbitstype(T) && sizeof(T) in (4, 8, 16) && align >= sizeof(T)
         v = convert(T, x)::T
         q = p + (Int(i) - 1) * aligned_sizeof(T)
-        st_evict_bits!(Val(sizeof(T)), UInt64(UInt(q)), reinterpret_bits(evict_bits_type(Val(sizeof(T))), v),
+        st_evict_bits!(Val(sizeof(T)), reinterpret(GlobalAddress, q), reinterpret_bits(evict_bits_type(Val(sizeof(T))), v),
                        l2_policy_evict_first())
         return p
     end
