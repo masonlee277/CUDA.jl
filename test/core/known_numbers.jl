@@ -229,8 +229,28 @@ end
         # (and it sees them all, folded or not)
         @test !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines))
     end
+    # An integer that swallows the other operand leaves a number, too. So integers only get into sums and differences
+    for calculation in ("mul.lo.s32 %r21, %r10, 0;", "and.b32 %r21, %r10, 0;", "or.b32 %r21, %r10, -1;", "shl.b32 %r21, %r10, 32;", "mad.lo.s32 %r21, %r10, 0, 3;")
+        @test reciprocals(".reg .b32 %r<30>;\nld.global.u32 %r10, [%rd1];\n$calculation\nadd.s32 %r22, %r21, 3;\ncvt.rn.f32.s32 %f29, %r22;") == 0      # (as `ptxas` 13.5 does it)
+    end
     # A comparison for equality never gets a number of ours: behind `x == 10`, `x` is 10
     @test !occursin(ten, first(example_with_numbers("setp.eq.f32 \t%p1, %r10, %r1;\nselp.f32 \t%r30, %r10, %r11, %p1;", Dict())))
+end
+
+@testset "integers that swallow the other operand" begin
+    # `%r1` holds a known integer here, whatever its value is
+    known = Set(["%r1"])
+    use(line) = CUDACore.use_of(CUDACore.read_statement(1, line), known)
+    swallowing = ("mul.lo.s32", "mul.hi.u32", "mul.wide.s32", "and.b32", "or.b32", "shl.b32", "shr.u32", "shr.s32", "min.u32", "max.u32", "min.s32", "rem.u32", "div.s32", "bfe.u32", "setp.lt.u32", "setp.ge.s32", "mul24.lo.s32")
+    for opcode in swallowing
+        result = startswith(opcode, "setp") ? "%p1" : "%r21"
+        @test use("\t$opcode \t$result, %r10, %r1;") === :nothing && use("\t$opcode \t$result, %r1, %r10;") === :nothing
+    end
+    @test use("\tmad.lo.s32 \t%r21, %r10, %r1, %r11;") === :nothing && use("\tmad.lo.s32 \t%r21, %r10, %r11, %r1;") === :nothing
+    for opcode in ("add.s32", "sub.s32", "add.s64", "add.rn.f32", "mul.rn.f32", "max.f32", "setp.lt.f32")
+        @test use("\t$opcode \t$(startswith(opcode, "setp") ? "%p1" : "%r21"), %r10, %r1;") === :number
+    end
+    @test use("\tselp.b32 \t%r21, %r10, %r1, %p1;") === :number
 end
 
 @testset "limits that leave one number" begin

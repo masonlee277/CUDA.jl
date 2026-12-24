@@ -157,8 +157,14 @@ function use_of(i::PTXInstruction, known)
     end
     # behind `x == known`, `x` is a constant, too
     occursin(r"^set.*\.(eq|ne|equ|neu)\.", i.opcode) && return :nothing
+    # An integer can swallow the other operand: `n * 0`, `n & 0`, `n | -1` or `n << 32` have one value for each `n`, and so has the unsigned
+    # `n < 0`. In a sum or a difference the other operand always comes through, and a choice or a copy has it or not
+    is_integer_calculation(i) && !(root(i.opcode) in ("add", "sub")) && return :nothing
     return :number
 end
+
+# (all that isn't about floating-point numbers, or about the way that a predicate decides. A conversion from an integer is one, too)
+is_integer_calculation(i::PTXInstruction) = !(root(i.opcode) in ("selp", "slct", "mov")) && occursin(r"\.[subB](8|16|32|64)(x2)?$", i.opcode)
 
 is_word(r) = startswith(r, r"%[rf]\d")
 is_predicate(r) = startswith(r, r"%p\d")
