@@ -488,7 +488,7 @@ function comparisons_out_of_range(lines)
             pending = copy(i.operands)
             while !isempty(pending)
                 for w in get(writers, pop!(pending), ())
-                    (is_limit(w) || negates(w) || !isempty(copied_operands(w)) || w.line in numbers) && !(w.line in found) || continue
+                    (is_limit(w) || changes_sign(w) || !isempty(copied_operands(w)) || w.line in numbers) && !(w.line in found) || continue
                     push!(found, w.line); append!(pending, w.operands)
                 end
             end
@@ -518,7 +518,7 @@ function made_of_numbers(instructions)
 end
 
 is_limit(i::PTXInstruction) = root(i.opcode) in ("min", "max") && endswith(i.opcode, ".f32")
-negates(i::PTXInstruction) = i.opcode in ("neg.f32", "neg.ftz.f32")
+changes_sign(i::PTXInstruction) = i.opcode in ("neg.f32", "neg.ftz.f32", "abs.f32", "abs.ftz.f32")
 
 # The smallest and the largest result of an instruction, if its operands can be anything
 function range_of_results(i::PTXInstruction, of_integers, numbers)
@@ -527,7 +527,7 @@ function range_of_results(i::PTXInstruction, of_integers, numbers)
     name == "cvt" && occursin(r"\.f\d+\.[usb]\d+$", i.opcode) && return of_integers
     endswith(i.opcode, ".f32") && occursin(".sat.", i.opcode) && return (0f0, 1f0)
     name in ("sin", "cos", "tanh") && return (-1f0, 1f0)
-    name in ("abs", "ex2", "sqrt", "rsqrt") && return (0f0, Inf32)
+    name in ("ex2", "sqrt", "rsqrt") && return (0f0, Inf32)
     return (-Inf32, Inf32)
 end
 
@@ -550,16 +550,19 @@ function ranges_of_registers(instructions; of_integers = (-Inf32, Inf32), number
     while true
         before = copy(range)
         for i in instructions
-            limits = is_limit(i)
-            ranges = map(range_of, limits || negates(i) ? i.operands : copied_operands(i))
-            new = isempty(ranges) ? range_of_results(i, of_integers, numbers) : !limits && !negates(i) ? foldl(either, ranges) : any(isnothing, ranges) ? nothing :
-                  negates(i) ? .-reverse(only(ranges)) :
+            limits, sign = is_limit(i), changes_sign(i)
+            ranges = map(range_of, limits || sign ? i.operands : copied_operands(i))
+            new = isempty(ranges) ? range_of_results(i, of_integers, numbers) : !limits && !sign ? foldl(either, ranges) : any(isnothing, ranges) ? nothing :
+                  sign ? with_other_sign(root(i.opcode), only(ranges)...) :
                   (f = root(i.opcode) == "max" ? max : min; (f(ranges[1][1], ranges[2][1]), f(ranges[1][2], ranges[2][2])))
             new === nothing || foreach(r -> range[r] = on_two_ways(get(range, r, nothing), new), i.results)
         end
         isequal(range, before) && return range
     end
 end
+
+# (of several ways, the absolute value can only come out narrower than it is)
+with_other_sign(name, low, high) = name == "neg" ? (-high, -low) : (max(0f0, low, -high), max(-low, high))
 
 # The registers that limits leave one number for on some way, as `min(max(x, 2), 1)` does, also with copies, choices and more limits in between
 function limited_to_one_number(instructions)

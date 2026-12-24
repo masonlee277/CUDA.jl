@@ -184,6 +184,7 @@ end
             ("add.rn.sat.f32 \t%r2, %r1, %r1;", ("0f3F000000",), (zero, one, two)), ("cvt.rn.f32.s32 \t%r2, %r1;", (), (minus_one, zero, two)),
             ("abs.f32 \t%r3, %r1;\nneg.f32 \t%r4, %r3;\nmov.b32 \t%r2, %r4;", (minus_one,), (zero, one)),
             ("min.f32 \t%r3, %r1, $one;\nmax.f32 \t%r2, %r3, $minus_one;", (zero,), (one, minus_one, two)),
+            ("cos.approx.f32 \t%r3, %r1;\nabs.f32 \t%r2, %r3;", ("0f3F000000",), (zero, one, two)), ("max.f32 \t%r3, %r1, $one;\nabs.f32 \t%r2, %r3;", (two,), (zero, one)),
             # from two places, and from the round before: one way that tells it is enough
             ("abs.f32 \t%r2, %r1;\nld.global.f32 \t%r2, [%rd1];", (one,), (zero, minus_one, infinity)), ("abs.f32 \t%r2, %r1;\nmin.f32 \t%r2, %r2, $two;", (one,), (zero, minus_one, two)),
             ("ld.global.f32 \t%r3, [%rd1];\nmax.f32 \t%r2, %r3, $minus_one;\nsin.approx.f32 \t%r3, %r2;", (zero,), (one, minus_one, two)),
