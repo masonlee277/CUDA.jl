@@ -71,6 +71,8 @@ function launch_in_front!(launch, scope::CaptureScope, before::Vector{CUgraphNod
     stream, graph, params = scope.stream, Ref{CUgraph}(), Ref{CUDA_KERNEL_NODE_PARAMS}()
     cuStreamGetCaptureInfo_v3(stream, Ref{CUstreamCaptureStatus}(), C_NULL, graph, C_NULL, C_NULL, Ref{Csize_t}())
     cuGraphKernelNodeGetParams_v2(node, params)
+    # (only their number is set, so a second dimension would be lost)
+    params[].gridDimY == params[].gridDimZ == 1 || throw(ArgumentError("`f` has to launch its blocks in one dimension"))
     edges(n) = Base.fill(edge_data(:completion), n)
     continue_behind(nodes) = cuStreamUpdateCaptureDependencies_v2(stream, nodes, edges(length(nodes)), length(nodes),
                                                                   CU_STREAM_SET_CAPTURE_DEPENDENCIES)
