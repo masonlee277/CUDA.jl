@@ -197,10 +197,12 @@ used when a kernel is in neither Julia's code cache nor a package image, and nev
 precompiling. A cache is a named tuple of functions, called with `cufunction_lock` held unless
 noted otherwise:
 
-- `lookup(job) -> Union{Nothing,CUDACompilerResults}`: the results of an earlier compilation of
-  `job`, which then skips code generation. Return the same object for later lookups, as it also
-  holds the kernel handles of this session.
-- `store(job, results)`: keep the results of a compilation. The job may be looked up again.
+- `lookup(job) -> Union{Nothing,CUDACompilerResults,GPUCompiler.AccuraciesNeeded}`: the results of
+  an earlier compilation of `job`, which then skips code generation. Return the same object for later
+  lookups, as it also holds the kernel handles of this session. If the compilation ended with
+  `AccuraciesNeeded`, return that.
+- `store(job, results)`: keep the results of a compilation, or the `AccuraciesNeeded` that it ended
+  with. The job may be looked up again.
 - `assemble(f, job, asm, needs_cudadevrt) -> Vector{UInt8}`: the image for the PTX code `asm`,
   calling `f()` to run `ptxas` and `nvlink`. Called without the lock.
 - `ask(job, image, question)`, optional: what `ask_device(image, question)` returns, now or earlier. Called without the lock.
@@ -1080,7 +1082,8 @@ end
         end
         cache = active_kernel_cache()
         if cache !== nothing
-            res = cache.lookup(job)::Union{Nothing,CUDACompilerResults}
+            res = cache.lookup(job)::Union{Nothing,CUDACompilerResults,GPUCompiler.AccuraciesNeeded}
+            res isa GPUCompiler.AccuraciesNeeded && throw(res)
             res === nothing || return res
         end
         assembled = get(assembling_jobs, job, nothing)
@@ -1093,7 +1096,14 @@ end
 # kept separate so that the cache-hit path above stays cheap
 @noinline function compile_and_store(job::CompilerJob)::CUDACompilerResults
     t0 = time_ns()
-    ptx = emit_ptx(job)
+    ptx = try
+        emit_ptx(job)
+    catch err
+        # (another session needn't generate this kernel to learn that)
+        cache = active_kernel_cache()
+        err isa GPUCompiler.AccuraciesNeeded && cache !== nothing && cache.store(job, err)
+        rethrow()
+    end
     compile_time = time_ns() - t0
     assembled = Threads.Condition(cufunction_lock)
     assembling_jobs[job] = assembled

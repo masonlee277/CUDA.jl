@@ -82,6 +82,10 @@ these names, all of them compute the bits that they compute alone. The options a
 accurate kernel, without a limit on registers that is lower than what another one may take. Returns
 `nothing` if the kernels differ in options that belong to a whole kernel, e.g. if only one of them flushes
 subnormal numbers.
+
+A kernel can also say itself how accurate it is, with [`GPUCompiler.with_accuracy`](@ref). Only the compiler sees that, and it
+counts if the back-end says nothing. If another back-end does, the compiler ends with [`GPUCompiler.AccuraciesNeeded`](@ref), but only
+where it can tell that nothing was said: not if the default isn't exact, and not if the whole kernel is. Those aren't joined either.
 """
 function joined_backend(backends::CUDABackend...)
     of_a_whole_kernel(b) = (b.always_inline, b.fastmath, b.rdc, b.clustersize, b.prefer_blocks,
@@ -89,6 +93,9 @@ function joined_backend(backends::CUDABackend...)
     allequal(map(of_a_whole_kernel, backends)) || return nothing
     maths = map(math_options, backends)
     least_accurate = argmax(map(GPUCompiler.accuracy_loss, maths))
+    say_nothing = map(b -> all(option -> get(b.options, option, nothing) === nothing, (:prec_div, :math_diet, :shared_recip)), backends)
+    is_exact(math) = math == GPUCompiler.EXACT
+    any(say_nothing) && (!is_exact(maths[findfirst(say_nothing)]) || !all(say_nothing) && is_exact(maths[least_accurate])) && return nothing
     (; prefer_blocks, always_inline, fastmath, rdc, codegen, clustersize, options) = backends[least_accurate]
     limits = map(b -> b.maxregs, backends)
     maxregs = any(isnothing, limits) ? nothing : maximum(limits)

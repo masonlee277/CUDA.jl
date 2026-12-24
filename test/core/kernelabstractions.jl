@@ -179,6 +179,16 @@ end
     @test first(joined_backend(exact, corrected)) == corrected
     @test joined_backend(exact, CUDABackend(; ftz=true)) === nothing
     @test joined_backend(exact, CUDABackend(; fastmath=true)) === nothing
+    # a kernel whose back-end says nothing about its accuracy may say it itself. These joins would pass over that without an error
+    @test joined_backend(exact, CUDABackend(; prec_div=2)) === nothing
+    @test joined_backend(CUDABackend(; prec_div=2), CUDABackend(; prec_div=2)) !== nothing
+    CUDACore.DEFAULT_PREC_DIV[] = 0
+    try
+        @test joined_backend(exact, exact) === joined_backend(exact, fast) === nothing
+        @test joined_backend(fast, corrected) !== nothing
+    finally
+        CUDACore.DEFAULT_PREC_DIV[] = nothing
+    end
 
     n = 2^16
     a, b = CuArray(exp.(range(-80f0, 80f0, n))), CuArray(Float32.(20 .* sin.(1:n)))
