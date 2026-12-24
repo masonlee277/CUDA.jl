@@ -142,6 +142,9 @@ end
         return (Int(blocks.x), Int(blocks.y), Int(blocks.z)), IN_ORDER
     end
     if levels_in_use & GOES_UP_COLUMNS != 0
+        # (the compiler has proved that a level finds its values below for as many levels as a launch can have groups. A launch with more
+        # of them fails, as it does with one level for each group)
+        blocks.z <= MAX_BLOCKS || return (Int(blocks.x), Int(blocks.y), Int(blocks.z)), IN_ORDER
         levels = @something LEVELS_OF_A_BLOCK[] levels_of_a_block(
             blocks, threads, attribute(device(), DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
             bytes_of_cell=levels_in_use & ~GOES_UP_COLUMNS, pages=OPEN_PAGES[])

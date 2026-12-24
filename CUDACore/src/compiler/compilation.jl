@@ -738,15 +738,21 @@ end
 end
 
 # A compiler pass can ask for a limit of registers, so that more threads fit. It can't know what `ptxas` then has to
-# spill: with more bytes than this for a thread, it assembles the kernel without the limit.
+# spill: with more bytes than this for a thread, the kernel gets the next one of these limits, and none after the last.
+# (Each of them is a step at which one more or one fewer group of 256 threads fits. Without a limit, `ptxas` takes registers
+# that it doesn't need: a kernel with 157 had nothing to spill with 112.)
 const MOST_BYTES_FOR_A_LIMIT = 16
+const NEXT_LIMITS = (80, 96, 128)
 
-# The PTX code without the limit of registers that a pass asked for, if that spills. `nothing` if it can stay
-function without_costly_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString)
+# The PTX code with the next limit of registers, if the one that a pass asked for spills. `nothing` if it can stay
+function with_next_limit(@nospecialize(job::CompilerJob), asm::String, log::AbstractString)
     job.config.target.maxregs === nothing || return nothing     # (the launch asked for it)
-    occursin(r"\.maxnreg\s+\d+", asm) || return nothing
+    limit = match(r"\.maxnreg\s+(\d+)", asm)
+    limit === nothing && return nothing
     spilled = [parse(Int, m[1]) for m in eachmatch(r"(\d+) bytes spill (?:stores|loads)", log)]
-    return maximum(spilled; init=0) > MOST_BYTES_FOR_A_LIMIT ? replace(asm, r"\.maxnreg\s+\d+" => "") : nothing
+    maximum(spilled; init=0) > MOST_BYTES_FOR_A_LIMIT || return nothing
+    next = findfirst(>(parse(Int, limit[1])), NEXT_LIMITS)
+    return replace(asm, r"\.maxnreg\s+\d+" => next === nothing ? "" : ".maxnreg $(NEXT_LIMITS[next])")
 end
 
 # run `ptxas` on PTX code. returns the file with the machine code.
@@ -789,10 +795,10 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
         @debug "PTX compiler log:\n" * log _group=:CUDA
     end
     rm(ptx_input)
-    unlimited = without_costly_limit(job, asm, log)
-    if unlimited !== nothing
+    with_more = with_next_limit(job, asm, log)
+    if with_more !== nothing
         rm(ptxas_output; force=true)
-        return run_ptxas(job, unlimited, options)
+        return run_ptxas(job, with_more, options)
     end
     return ptxas_output
 end
