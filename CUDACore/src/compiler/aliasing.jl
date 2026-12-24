@@ -633,7 +633,7 @@ end
     n = fieldcount(T)
     # only the fields that `_alias_leaves` and `_integer_leaves` look at
     fields = filter(i -> isconcretetype(fieldtype(T, i)), 1:n)
-    combine = f === typeof(pointer_displacement) ? :+ : f in (typeof(number_key), typeof(key_of_numbers)) ? :add_key : :max
+    combine = f === typeof(pointer_displacement) ? :+ : f in (typeof(number_key), typeof(key_of_numbers), typeof(key_of_all)) ? :add_key : :max
     if n > 1 && length(fields) == n && allequal(fieldtype(T, i) for i in 1:n)
         return quote
             largest = f(getfield(x, 1))

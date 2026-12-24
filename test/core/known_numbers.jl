@@ -15,6 +15,12 @@ struct OtherParameters
 end
 CUDACore.constant_numbers(::Type{<:KeptParameters}) = true
 
+# integers count only in a type that says so, also inside of one whose numbers are kept
+struct KeptIntegers{T}
+    values::T
+end
+CUDACore.constant_integers(::Type{<:KeptIntegers}) = true
+
 # the code that the pass makes from PTX code, with answers in place of a device
 module TextOfKnownNumbers
     header = """
@@ -93,6 +99,12 @@ end
     @test occursin("\tbra \t\$L_1;", options(true)) && !occursin("bra", options(false))
     @test occursin("mov.f32 \t%r30, %r30;", options(true)) && occursin("mov.f32 \t%r30, %r10;", options(false))
 
+    # an integer that turns into a number
+    asm, found = example_with_numbers("""
+        cvt.rn.f32.s32 \t%r11, %r2;
+        mul.rn.f32 \t%r30, %r10, %r11;""", Dict("%r11" => 1))
+    @test found.question.registers[1] == ["%r11"] && occursin("mul.rn.f32 \t%r30, %r10, 0f3F800000;", asm)
+
     # but it stays if an approximate instruction had only a constant then
     body = """
         setp.gt.f32 \t%p1, %r2, %r3;
@@ -128,6 +140,13 @@ end
         allocated(p) = @allocated known_numbers(identity, (p,))
         allocated(a)
         @test allocated(a) == 0
+        # integers: each word of each of them, and none outside of such a type
+        integers(values...) = argument_bounds(identity, (KeptIntegers(values),)).numbers
+        @test allunique([integers(1, 0), integers(0, 1), integers(1, 1), integers(1 << 32, 0), integers(1), integers(Int32(1), Int32(0)), integers(1, 0.0f0)])
+        @test numbers_by_key[integers(-1, Int32(2), 1.0f0)].values == UInt32[0xffffffff, 0xffffffff, 2, 0x3f800000]
+        @test argument_bounds(identity, (1, (2, Int32(3)))).numbers == 0
+        with_integers = KeptParameters(273.16f0, 0.3f0, (1.0f0, 9.0f0), 0.1f0, 0.0f0, (KeptIntegers(7), 8))
+        @test numbers_by_key[argument_bounds(identity, (with_integers,)).numbers].values == [reinterpret(UInt32, [273.16f0, 0.3f0, 1.0f0, 9.0f0, 0.1f0, 0.0f0]); 7; 0]
         # a hash with the numbers of somebody else is an error, and not a wrong result
         try
             numbers_by_key[key] = NumbersOfLaunch(key, reinterpret(UInt32, [273.16f0, 0.3f0, 9.0f0, 1.0f0, 0.1f0, 0.0f0]))
@@ -154,6 +173,15 @@ function with_parameters!(out, x, p)
     return
 end
 
+function with_fractions!(out, x, kept)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    @inbounds if i <= length(x)
+        a, b = x[i], x[length(x) - i + 1]
+        out[i] = sum(map(f -> (f * a + (1 - f) * b) * a, kept.values))
+    end
+    return
+end
+
 @testset "kernels with known numbers" begin
     before = argument_numbers[]
     try
@@ -163,6 +191,12 @@ end
         parameters(divisor, option=0.0f0) = KeptParameters(divisor, 0.3f0, (0.7f0, 9.1f0), 0.1f0, option, nothing)
         for p in (parameters(273.16f0), parameters(67.0f0, 1.0f0), parameters(3.0f0))
             @test same(results(false, p), results(true, p))
+        end
+
+        # integers that choose between two terms
+        for parts in ((1, 1, 0), (0, Int32(1), 1), (1, 0, 2))
+            sums(on) = (argument_numbers[] = on; out = similar(x); @cuda(threads=256, blocks=256, with_fractions!(out, x, KeptIntegers(parts))); reinterpret(UInt32, Array(out)))
+            @test same(sums(false), sums(true))
         end
 
         # two models with other parameters, stepped in turns: each launch gets its own numbers

@@ -461,6 +461,22 @@ program runs, as a time step can: that would cost a second compilation, and noth
 """
 constant_numbers(T) = false
 
+"""
+    CUDACore.constant_integers(::Type{T}) -> Bool
+
+The same for the integers as well as the `Float32` numbers in `T`. Only for a type that holds nothing else: with a known size of an array
+or a known end of a loop, `ptxas` writes loops out in another way.
+"""
+constant_integers(T) = false
+
+# which numbers in something of type `T` are known, if `known` are those of what it is in: 0 for none, 1 for `Float32`, 2 for integers, too
+known_in(T, known) = constant_integers(T) ? 2 : max(known, constant_numbers(T) ? 1 : 0)
+
+const KnownInteger = Union{Int32,UInt32,Int64,UInt64}
+words(x::Float32) = (reinterpret(UInt32, x),)
+words(x::Union{Int32,UInt32}) = (x % UInt32,)
+words(x::Union{Int64,UInt64}) = (x % UInt32, (x >>> 32) % UInt32)
+
 # whether to compile kernels for them. (Not an uppercase name as other switches have, which are a part of the key of each kernel on
 # disk: the numbers are part of it already.)
 const argument_numbers = Ref(false)
@@ -470,9 +486,11 @@ has_fields(::Type{T}) where {T} = isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <
 
 # A hash of the numbers in the arguments, or 0 if there are none
 @inline number_key(x::T) where {T} =
-    constant_numbers(T) ? key_of_numbers(x) : has_fields(T) ? _combine_fields(number_key, x) : UInt64(0)
+    constant_integers(T) ? key_of_all(x) : constant_numbers(T) ? key_of_numbers(x) : has_fields(T) ? _combine_fields(number_key, x) : UInt64(0)
 @inline key_of_numbers(x::Float32) = UInt64(reinterpret(UInt32, x)) + 1
-@inline key_of_numbers(x::T) where {T} = has_fields(T) ? _combine_fields(key_of_numbers, x) : UInt64(0)
+@inline key_of_numbers(x::T) where {T} = constant_integers(T) ? key_of_all(x) : has_fields(T) ? _combine_fields(key_of_numbers, x) : UInt64(0)
+@inline key_of_all(x::Union{Float32,KnownInteger}) = foldl(add_key, words(x); init=UInt64(1))
+@inline key_of_all(x::T) where {T} = has_fields(T) ? _combine_fields(key_of_all, x) : UInt64(0)
 # (not the same for `b` and `a`: parameters that change places are others)
 @inline add_key(a, b) = (h = (bitrotate(UInt64(a), 5) ⊻ UInt64(b)) * 0x9e3779b97f4a7c15; h ⊻ (h >> 32))
 
@@ -492,7 +510,7 @@ const last_numbers = Ref(NumbersOfLaunch(0, UInt32[]))
     numbers = last_numbers[]
     numbers.key === key || (numbers = remember_numbers(key, f, args))
     # (two sets of numbers with one hash are next to impossible, but nobody would notice that a kernel has the wrong ones)
-    position_behind(numbers.values, 1, (f, args), false) === length(numbers.values) + 1 || throw_same_hash()
+    position_behind(numbers.values, 1, (f, args), 0) === length(numbers.values) + 1 || throw_same_hash()
     return key
 end
 
@@ -501,7 +519,7 @@ end
 @noinline function remember_numbers(key, f, args)
     numbers = Base.@lock numbers_lock get!(numbers_by_key, key) do
         values = UInt32[]
-        foreach(x -> collect_numbers!(values, x, false), (f, args...))
+        foreach(x -> collect_numbers!(values, x, 0), (f, args...))
         NumbersOfLaunch(key, values)
     end
     last_numbers[] = numbers
@@ -512,30 +530,32 @@ values_of(bounds::ArgumentBounds) =
     (numbers = Base.@lock numbers_lock get(numbers_by_key, bounds.numbers, nothing); numbers === nothing ? nothing : numbers.values)
 
 # Do the numbers of `x` stand in `values` from position `n` on? The position behind them, or 0
-@inline position_behind(values, n, x::Float32, inside) =
-    !inside ? n : 0 < n <= length(values) && @inbounds(values[n]) === reinterpret(UInt32, x) ? n + 1 : 0
-@inline @generated function position_behind(values, n, x::T, inside) where {T}
+@inline position_behind(values, n, x::Float32, known) = known < 1 ? n : behind_words(values, n, words(x))
+@inline position_behind(values, n, x::KnownInteger, known) = known < 2 ? n : behind_words(values, n, words(x))
+@inline behind_words(values, n, words) =
+    0 < n && n + length(words) - 1 <= length(values) && all(i -> @inbounds(values[n+i-1]) === words[i], eachindex(words)) ? n + length(words) : 0
+@inline @generated function position_behind(values, n, x::T, known) where {T}
     has_fields(T) || return :n
-    steps = [:(n = position_behind(values, n, getfield(x, $i), inside)) for i in 1:fieldcount(T)]
-    return :(inside |= constant_numbers(T); $(steps...); n)
+    steps = [:(n = position_behind(values, n, getfield(x, $i), known)) for i in 1:fieldcount(T)]
+    return :(known = known_in(T, known); $(steps...); n)
 end
 
-function collect_numbers!(values, @nospecialize(x), inside)
+function collect_numbers!(values, @nospecialize(x), known)
     T = typeof(x)
-    inside |= constant_numbers(T)
-    if T === Float32
-        inside && push!(values, reinterpret(UInt32, x))
+    known = known_in(T, known)
+    if T === Float32 || T <: KnownInteger
+        known >= (T === Float32 ? 1 : 2) && append!(values, words(x))
     elseif has_fields(T)
-        foreach(i -> collect_numbers!(values, getfield(x, i), inside), 1:fieldcount(T))
+        foreach(i -> collect_numbers!(values, getfield(x, i), known), 1:fieldcount(T))
     end
 end
 
-function number_leaves!(leaves, @nospecialize(T), arg, offset, inside, world)
-    inside |= Base.invoke_in_world(world, constant_numbers, T)::Bool
-    if T === Float32
-        inside && push!(leaves, (arg, offset))
+function number_leaves!(leaves, @nospecialize(T), arg, offset, known, world)
+    known = Base.invoke_in_world(world, known_in, T, known)::Int
+    if T === Float32 || T <: KnownInteger
+        known >= (T === Float32 ? 1 : 2) && append!(leaves, ((arg, offset + byte) for byte in 0:4:sizeof(T)-1))
     elseif has_fields(T)
-        foreach(i -> number_leaves!(leaves, fieldtype(T, i), arg, offset + Int(fieldoffset(T, i)), inside, world), 1:fieldcount(T))
+        foreach(i -> number_leaves!(leaves, fieldtype(T, i), arg, offset + Int(fieldoffset(T, i)), known, world), 1:fieldcount(T))
     end
     return leaves
 end
@@ -548,7 +568,7 @@ function known_words(@nospecialize(job::CompilerJob), entry::LLVM.Function, para
     key === UInt64(0) && return words
     leaves = Tuple{Int,Int}[]
     for (arg, T) in enumerate(job.source.specTypes.parameters)
-        number_leaves!(leaves, T, arg, 0, false, job.world)
+        number_leaves!(leaves, T, arg, 0, 0, job.world)
     end
     values = values_of(job.config.params.argument_bounds)::Vector{UInt32}
     length(leaves) == length(values) || error("The numbers of a launch don't belong to the arguments of its kernel")
