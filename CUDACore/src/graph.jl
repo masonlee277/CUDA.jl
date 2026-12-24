@@ -807,8 +807,10 @@ mutable struct CuGraphExec
     # the edges of the graph, if some were left out (see `leave_out_edges!`)
     const edges::Union{Nothing,Vector{Tuple{Int,Int}}}
 
-    # the driver doesn't update such a graph (see `launch_for_entries`)
-    const sets_sizes::Bool
+    # the graph itself if one of its kernels sets the size of a launch (see `launch_for_entries`): that
+    # kernel has the handle of a node, which is gone when the graph is destroyed. The driver doesn't
+    # update such a graph
+    const kept_graph::Union{Nothing,CuGraph}
 end
 
 Base.unsafe_convert(::Type{CUgraphExec}, exec::CuGraphExec) = exec.handle
@@ -870,7 +872,7 @@ function instantiate_locked(graph::CuGraph, flags)
     memory = lease_memory(graph)
     exec = CuGraphExec(handle_ref[], graph.ctx, ReentrantLock(), WeakRef(graph), memory,
                        Dict{CUgraphNode,Vector{Managed}}(), locking_order(memory),
-                       allocations, nothing, 0, graph.edges, graph.sets_sizes)
+                       allocations, nothing, 0, graph.edges, graph.sets_sizes ? graph : nothing)
     resource_finalizer(exec)
     # (the driver asks for this)
     graph.sets_sizes && upload(exec)
@@ -992,7 +994,7 @@ Returns whether the update succeeded. Unless `throw_error` is false, an error is
 the update failed.
 """
 function update(exec::CuGraphExec, graph::CuGraph; throw_error::Bool=true)
-    if exec.sets_sizes || graph.sets_sizes
+    if exec.kept_graph !== nothing || graph.sets_sizes
         throw_error && error("Could not update the executable graph: a kernel sets the size of a launch")
         return false
     end
