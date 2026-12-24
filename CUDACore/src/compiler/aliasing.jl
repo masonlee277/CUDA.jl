@@ -395,6 +395,13 @@ function _large_alias_key(starts::Vector{UInt}, stops::Vector{UInt}, scratch::_A
         classes[i] = c
     end
     nclasses >= 2 || return UInt64(0)
+    # An array that begins where the first one of its class does has the negative number of the class (see `with_same_pointers`)
+    if ARGUMENT_SAME_POINTERS[]
+        @inbounds for i in 1:L
+            first = findfirst(==(labels[i]), labels)
+            first < i && starts[first] == starts[i] && (classes[i] = -classes[i])
+        end
+    end
 
     h = hash(L, UInt(0x9e3779b97f4a7c15))
     @inbounds for i in 1:L
@@ -423,9 +430,13 @@ end
 
 function _lookup_large_partition(key::UInt64)
     Base.@lock LARGE_ALIAS_LOCK begin
-        return get(LARGE_ALIAS_PARTITIONS, key, nothing)
+        classes = get(LARGE_ALIAS_PARTITIONS, key, nothing)
+        return classes === nothing ? nothing : abs.(classes)
     end
 end
+
+# whether each array is the same one as the first of its class, for a key of more than 256 arrays
+_same_in_large_partition(key::UInt64) = Base.@lock LARGE_ALIAS_LOCK LARGE_ALIAS_PARTITIONS[key] .< 0
 
 # collect `(starts, stops)` tuples of leaf extents across kernel arguments, or `nothing`
 # once more than `MAX_DISJOINT_LEAVES` leaves are encountered. `alias_pointer_offset` is
@@ -792,15 +803,22 @@ end
 
 function GPUCompiler.kernel_argument_same_pointers(@nospecialize(job::CUDAKernelJob))
     key = job.config.params.alias_key
-    key isa AliasPartition && any(!iszero, key.same) || return nothing
-    leaves = Base.invoke_in_world(job.world, _alias_leaves, job.source.specTypes)
-    first_of_class = Dict{Int,Tuple{Int,Int}}()
-    same = NTuple{4,Int}[]
-    for (j, (arg, offset, _)) in enumerate(leaves)
-        first = get!(first_of_class, alias_class(key, j), (arg, offset))
-        (key.same[((j - 1) >> 6) + 1] >> ((j - 1) & 63)) & 1 == 1 && push!(same, (arg, offset, first...))
+    is_same = if key isa AliasPartition && any(!iszero, key.same)
+        j -> (key.same[((j - 1) >> 6) + 1] >> ((j - 1) & 63)) & 1 == 1
+    elseif key isa UInt64 && key !== ALL_DISJOINT_KEY && (key & UInt64(0xf)) == LARGE_ALIAS_KEY_TAG
+        same = _same_in_large_partition(key)
+        any(same) || return nothing
+        j -> same[j]
+    else
+        return nothing
     end
-    return same
+    first_of_class = Dict{Int,Tuple{Int,Int}}()
+    found = NTuple{4,Int}[]
+    for (j, (arg, offset, class)) in enumerate(GPUCompiler.kernel_argument_alias_classes(job))
+        first = get!(first_of_class, class, (arg, offset))
+        is_same(j) && push!(found, (arg, offset, first...))
+    end
+    return found
 end
 
 function GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::CUDAKernelJob))
