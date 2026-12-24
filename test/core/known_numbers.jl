@@ -169,15 +169,41 @@ ptx_lines(body) = split("header\n.visible .entry example(\n)\n{\n.reg .b32 %r<40
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.eq.f32 \t%p1, %r1, 0f43889333;\nsetp.lt.f32 \t%p2, %r1, 0f43889333;")) == [6, 7]
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ge.f32 \t%p2, %r2, 0f43889333;\nsetp.ge.f32 \t%p3, %r1, 0f43889334;")) == []
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f00000000;\nsetp.ge.f32 \t%p2, %r1, 0f80000000;")) == [6, 7]      # 0 and -0
-    # a limit beside a comparison with the same number, and infinity
+    # a limit beside a comparison with the same number
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.ge.f32 \t%p1, %r1, 0f40000000;\nmin.f32 \t%r2, %r1, 0f40000000;")) == [6, 7]
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.ge.f32 \t%p1, %r1, 0f40000000;\nmin.f32 \t%r2, %r1, 0f40000001;\nmin.f32 \t%r3, %r1, 0f40000001;")) == []
-    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.geu.f32 \t%p1, %r1, 0f7F800000;")) == [6]
+end
+
+@testset "comparisons out of range" begin
+    # (the comparison is the last line, and the others make its first operand)
+    decided(body) = (found = CUDACore.comparisons_out_of_range(ptx_lines(body)); 5 + count(';', body) in found)
+    minus_one, zero, one, two, infinity = "0fBF800000", "0f00000000", "0f3F800000", "0f40000000", "0f7F800000"
+    for comparison in ("setp.lt.f32 \t%p1", "setp.geu.f32 \t%p1", "min.f32 \t%r9", "max.f32 \t%r9"), (made, inside, outside) in (
+            ("ld.global.f32 \t%r2, [%rd1];", (minus_one, zero, two), (infinity, "0fFF800000")), ("abs.f32 \t%r2, %r1;", (one,), (zero, "0f80000000", minus_one, infinity)),
+            ("ex2.approx.f32 \t%r2, %r1;", (one,), (zero, minus_one)), ("cos.approx.f32 \t%r2, %r1;", (zero,), (one, minus_one, two)),
+            ("add.rn.sat.f32 \t%r2, %r1, %r1;", ("0f3F000000",), (zero, one, two)), ("cvt.rn.f32.s32 \t%r2, %r1;", (), (minus_one, zero, two)),
+            ("abs.f32 \t%r3, %r1;\nneg.f32 \t%r4, %r3;\nmov.b32 \t%r2, %r4;", (minus_one,), (zero, one)),
+            ("min.f32 \t%r3, %r1, $one;\nmax.f32 \t%r2, %r3, $minus_one;", (zero,), (one, minus_one, two)),
+            # from two places, and from the round before
+            ("abs.f32 \t%r2, %r1;\nld.global.f32 \t%r2, [%rd1];", (zero, minus_one), (infinity,)), ("abs.f32 \t%r2, %r1;\nmin.f32 \t%r2, %r2, $two;", (one, two), (zero, minus_one)),
+            # numbers alone, whatever is made of them
+            ("selp.f32 \t%r3, $one, $two, %p2;\nmul.rn.f32 \t%r2, %r3, $two;", (), (zero, one, two)))
+        for number in inside, operands in ("%r2, $number", "$number, %r2")
+            @test !decided("$made\n$comparison, $operands;")
+        end
+        for number in outside, operands in ("%r2, $number", "$number, %r2")
+            @test decided("$made\n$comparison, $operands;")
+        end
+    end
+    # a choice between equal numbers decides a comparison behind it: the numbers go back. No range is wide enough for an equality
+    @test CUDACore.comparisons_out_of_range(ptx_lines("setp.gt.f32 \t%p1, %r1, $one;\nselp.f32 \t%r2, $two, $two, %p1;\nsetp.lt.f32 \t%p2, %r2, $one;")) == [7, 8]
+    @test CUDACore.comparisons_out_of_range(ptx_lines("selp.f32 \t%r2, $one, %r3, %p1;\nsetp.eq.f32 \t%p2, %r2, $two;")) == [6, 7]
+    @test isempty(CUDACore.comparisons_out_of_range(ptx_lines("ld.global.f32 \t%r2, [%rd1];\nld.global.f32 \t%r3, [%rd1+4];\nsetp.lt.f32 \t%p2, %r2, %r3;")))
 end
 # (also through copies and choices. The first of each pair leaves one number, the second doesn't)
 @testset "numbers that are copied on the way" begin
     ten, eleven = "0f41200000", "0f41300000"
-    sees(body) = (lines = ptx_lines(body * "\nrcp.approx.f32 \t%r9, %r8;"); !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines)))
+    sees(body) = (lines = ptx_lines(body * "\nrcp.approx.f32 \t%r9, %r8;"); !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines)) || !isempty(CUDACore.comparisons_out_of_range(lines)))
     copied(limit) = "min.f32 \t%r2, %r1, $limit;\nmov.b32 \t%r3, %r2;\nmax.f32 \t%r8, %r3, $ten;"
     @test sees(copied(ten)) && !sees(copied(eleven))
     chosen(other) = "min.f32 \t%r2, %r1, $ten;\nselp.f32 \t%r3, %r2, $other, %p1;\nmax.f32 \t%r8, %r3, $ten;"
@@ -222,12 +248,17 @@ end
             "max(min(x, 10), 10)" => "min.f32 %f28, %f10, $ten;\nmax.f32 %f29, %f28, $ten;",
             "the same through a copy" => "min.f32 %f28, %f10, $ten;\nmov.f32 %f27, %f28;\nmax.f32 %f29, %f27, $ten;",
             "x >= 10 and x <= 10" => "setp.ge.f32 %p1, %f10, $ten;\nsetp.le.f32 %p2, %f10, $ten;\nand.pred %p3, %p1, %p2;\n@!%p3 bra \$L_9;\nmov.f32 %f29, %f10;",
-            "x > Inf decides a branch" => "mov.f32 %f29, 0f41300000;\nsetp.gt.f32 %p1, %f10, $infinity;\n@!%p1 bra \$L_5;\nmov.f32 %f29, %f10;\n\$L_5:"]
+            "x > Inf decides a branch" => "mov.f32 %f29, 0f41300000;\nsetp.gt.f32 %p1, %f10, $infinity;\n@!%p1 bra \$L_5;\nmov.f32 %f29, %f10;\n\$L_5:",
+            # what a function can't reach, and what follows from a choice between two equal numbers
+            "cos(x) < -273 decides a choice" => "cos.approx.ftz.f32 %f28, %f10;\nsetp.lt.f32 %p1, %f28, 0fC388947B;\nselp.f32 %f29, %f10, $ten, %p1;",
+            "|x| < 0" => "abs.f32 %f28, %f10;\nsetp.lt.f32 %p1, %f28, 0f00000000;\nselp.f32 %f29, %f10, $ten, %p1;",
+            "2^x < 0" => "ex2.approx.ftz.f32 %f28, %f10;\nsetp.lt.f32 %p1, %f28, 0f00000000;\nselp.f32 %f29, %f10, $ten, %p1;",
+            "a choice between 10 and 10, and then 10 < -1" => "setp.gt.f32 %p1, %f10, 0f00000000;\nselp.f32 %f28, $ten, $ten, %p1;\nsetp.lt.f32 %p2, %f28, 0fBF800000;\nselp.f32 %f29, %f10, $ten, %p2;"]
     for (way, body) in ways
         lines = String.(split(text(body), '\n'))
-        @test reciprocals(body) == 1 || !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines))
+        @test reciprocals(body) == 1 || !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines)) || !isempty(CUDACore.comparisons_out_of_range(lines))
         # (and it sees them all, folded or not)
-        @test !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines))
+        @test !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines)) || !isempty(CUDACore.comparisons_out_of_range(lines))
     end
     # An integer that swallows the other operand leaves a number, too, and so do sums in which it cancels out. So no integer calculation gets one
     for calculation in ("mul.lo.s32 %r21, %r10, 0;", "and.b32 %r21, %r10, 0;", "or.b32 %r21, %r10, -1;", "shl.b32 %r21, %r10, 32;", "mad.lo.s32 %r21, %r10, 0, 3;")
@@ -235,6 +266,91 @@ end
     end
     # A comparison for equality never gets a number of ours: behind `x == 10`, `x` is 10
     @test !occursin(ten, first(example_with_numbers("setp.eq.f32 \t%p1, %r10, %r1;\nselp.f32 \t%r30, %r10, %r11, %p1;", Dict())))
+end
+
+# Random kernels. Each approximate instruction has a number of its own as input, and its result is stored at a place of its own, so the assembler may
+# neither leave it out nor join it with another one. If one is gone, a number of ours has decided its input, and the bits can be others
+module RandomKernels
+    using Random
+    const KNOWN = ("%r1", "%r2", "%r3")
+    const VALUES = (273.16f0, 2f0, 1f0, 0.5f0, 5f9, 0f0, -1f0, -0.5f0, -273.16f0)
+    const APPROXIMATE = ("rcp.approx.ftz.f32", "sqrt.approx.f32", "rsqrt.approx.f32", "ex2.approx.f32", "lg2.approx.f32", "sin.approx.f32")
+    # (the assembler may know in which range their results are)
+    const ONE_OPERAND = ("mov.b32", "neg.f32", "abs.f32", "abs.f32", "sqrt.approx.f32", "ex2.approx.f32", "ex2.approx.f32", "sin.approx.f32", "cos.approx.f32", "cvt.sat.f32.f32",
+                         "cvt.rn.f32.u32", "cvt.rn.f32.s32", "cvt.rmi.f32.f32")
+    literal(x) = "0f" * uppercase(string(reinterpret(UInt32, x); base = 16, pad = 8))
+
+    "The values of the three known numbers, and the lines of a kernel"
+    function kernel(rng; approximates = 6)
+        values = Tuple(shuffle(rng, collect(VALUES))[1:3])
+        literals = (literal.(values)..., literal(Inf32), literal(0f0), literal(-1f0))      # (the same numbers can stand in the code already)
+        lines, last = String[], Ref(99)
+        next() = "%r$(last[] += 1)"
+        number() = rand(rng, Bool) ? rand(rng, KNOWN) : rand(rng, literals)
+        predicate() = "%p$(rand(rng, 1:8))"
+        comparison(p, x) = "setp.$(rand(rng, ("lt", "le", "gt", "ge", "ltu", "geu"))).f32 \t$p, " * (rand(rng, 1:4) == 1 ? "$(number()), $x;" : "$x, $(number());")
+        places = 0      # in memory, one for each number that is loaded or stored
+        for _ in 1:approximates
+            x = next(); push!(lines, "ld.global.b32 \t$x, [%rd2+$(4(places += 1))];")
+            for _ in 1:rand(rng, 2:6)
+                kind, y, p = rand(rng, 1:14), next(), predicate()
+                if kind <= 2
+                    push!(lines, "$(rand(rng, ("min", "max"))).f32 \t$y, $x, $(number());")
+                elseif kind <= 5
+                    push!(lines, comparison(p, x), "selp.$(rand(rng, ("f32", "b32"))) \t$y, " * (rand(rng, Bool) ? "$x, $(rand(rng, KNOWN))" : "$(rand(rng, KNOWN)), $x") * ", $p;")
+                elseif kind <= 7      # a choice between two numbers, which can be the same one
+                    push!(lines, comparison(p, x), "selp.f32 \t$y, $(rand(rng, KNOWN)), $(rand(rng, literals)), $p;")
+                elseif kind <= 9
+                    push!(lines, "$(rand(rng, ONE_OPERAND)) \t$y, $x;", "st.global.b32 \t[%rd2+$(4(places += 1))], $y;")
+                elseif kind == 10
+                    push!(lines, "fma.rn.f32 \t$y, $x, $(rand(rng, KNOWN)), $(number());")
+                elseif kind == 13      # two questions about one number, joined
+                    push!(lines, comparison("%p9", x), comparison("%p10", x), "$(rand(rng, ("and", "or"))).pred \t$p, %p9, %p10;",
+                          "selp.f32 \t$y, $(rand(rng, KNOWN)), $(rand(rng, (x, literals...))), $p;")
+                elseif kind == 14      # and the second one behind a branch of the first
+                    label = "\$L_$(last[])"
+                    push!(lines, "mov.b32 \t$y, $(rand(rng, (x, KNOWN...)));", comparison(p, x), "@$(rand(rng, ("", "!")))$p bra \t$label;",
+                          comparison("%p9", x), "selp.f32 \t$y, $(rand(rng, KNOWN)), $(rand(rng, (x, literals...))), %p9;", "$label:")
+                elseif kind == 11
+                    push!(lines, "$(rand(rng, ("add.s32", "and.b32", "max.s32"))) \t$y, $x, $(rand(rng, KNOWN));")
+                else
+                    push!(lines, "$(rand(rng, ("add.rn.f32", "mul.rn.f32", "mul.rn.sat.f32"))) \t$y, $x, $(rand(rng, KNOWN));")
+                end
+                x = y
+            end
+            y = next(); push!(lines, "$(rand(rng, APPROXIMATE)) \t$y, $x;", "st.global.b32 \t[%rd2+$(4(places += 1))], $y;")
+        end
+        return values, join([lines; "mov.b32 \t%r30, %r10;"], '\n')
+    end
+
+    # all numbers, wherever they are read: this has to lose some, or these kernels show nothing
+    function everywhere(line, values)
+        startswith(line, r"\tld|\tst") && return line
+        integer = occursin(r"^\t\S+\.(s|b)32", line)
+        return foldl((l, (r, x)) -> replace(l, Regex("(?<=, )$r\\b") => integer ? "0x" * literal(x)[3:end] : literal(x)), zip(KNOWN, values); init = line)
+    end
+end
+
+@testset "no approximate instruction is lost in random kernels" begin
+    function approximates(text)      # that are left for the device
+        path = tempname(); write(path * ".ptx", replace(text, ".reg .b32 %r<40>;" => ".reg .b32 %r<200>;", ".reg .pred %p<9>;" => ".reg .pred %p<11>;"))
+        run(`$(CUDACore.CUDA_Compiler.ptxas()) --gpu-name sm_90 --output-file $path.cubin $path.ptx`)
+        code = read(`$(CUDACore.CUDA_Compiler.nvdisasm()) --print-code $path.cubin`, String)
+        foreach(rm, (path * ".ptx", path * ".cubin"))
+        return count(r"MUFU\.", code)
+    end
+    counts = asyncmap(1:40; ntasks = 4) do seed
+        values, body = RandomKernels.kernel(RandomKernels.Random.Xoshiro(seed))
+        before = TextOfKnownNumbers.example(body)
+        found = find_known_numbers(before, "example", (p, byte) -> p == 1 && byte <= 8 ? reinterpret(UInt32, values[byte÷4+1]) : nothing)
+        @assert isempty(found.question.registers[1]) && isempty(found.question.divisors[1])
+        after = put_known_numbers(found, [(UInt32[], UInt64[])])
+        blindly = join((RandomKernels.everywhere(line, values) for line in split(before, '\n')), '\n')
+        (; seed, before = approximates(before), after = approximates(after), blindly = approximates(blindly), written = before != after)
+    end
+    @test all(c -> c.before == c.after, counts)
+    @test count(c -> c.written, counts) > 30
+    @test count(c -> c.blindly < c.before, counts) > 10
 end
 
 @testset "integers that swallow the other operand" begin

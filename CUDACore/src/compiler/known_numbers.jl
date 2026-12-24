@@ -342,8 +342,8 @@ function put_known_numbers(found::KnownNumbers, answers)
             # (it was one of several numbers, and is the only one now because of a branch)
             always > first(get(before, line, (true, through))) && union!(givers, (i.line for f in found.functions for i in f.instructions if root(i.opcode) == "bra" && haskey(changed, i.line)))
         end
-        # behind `x <= known` and `x >= known`, `x` is a constant, as it is behind `x == known`
-        union!(givers, filter(l -> haskey(changed, l), equalities_in_two_steps(new)))
+        # behind `x <= known` and `x >= known`, `x` is a constant, as it is behind `x == known`. And `cos(x) > 2` is never true
+        union!(givers, filter(l -> haskey(changed, l), [equalities_in_two_steps(new); comparisons_out_of_range(new)]))
         isempty(givers) && return join(new, '\n')
         foreach(l -> delete!(changed, l), givers)
     end
@@ -439,6 +439,15 @@ end
 copied_operands(i::PTXInstruction) =
     root(i.opcode) == "mov" ? i.operands : root(i.opcode) in ("selp", "slct") ? i.operands[1:2] : String[]
 
+const COMPARISON = r"^(?:setp\.(eq|ne|lt|le|gt|ge|equ|neu|ltu|leu|gtu|geu)\..*|(min|max)(?:\..*)?\.)f32$"
+
+# The register and the number that an instruction compares, if it does that
+function compared_with_number(i::PTXInstruction)
+    occursin(COMPARISON, i.opcode) || return nothing, ""
+    a, b = i.operands
+    return is_register(a) && is_float(b) ? (a, b) : is_register(b) && is_float(a) ? (b, a) : (nothing, "")
+end
+
 # The lines that compare a number with the same known one in both directions, or for equality and in another way
 function equalities_in_two_steps(lines)
     found = Int[]
@@ -446,15 +455,11 @@ function equalities_in_two_steps(lines)
         comparisons = Dict{Tuple{String,Float32},Vector{Pair{Char,Int}}}()
         sources = sources_of_registers(f)
         for i in f.instructions
-            m = match(r"^(?:setp\.(eq|ne|lt|le|gt|ge|equ|neu|ltu|leu|gtu|geu)\..*|(min|max)(?:\..*)?\.)f32$", i.opcode)
-            m === nothing && continue
-            a, b = i.operands
-            is_register(a) == is_register(b) && continue
-            x, number = is_register(a) ? (a, b) : (b, a)
-            is_float(number) || continue
-            # (behind `x >= 2`, `min(x, 2)` is 2, and what isn't below infinity is infinity)
-            isinf(float_of(number)) && push!(found, i.line)
-            direction = m[1] === nothing ? m[2][2] : m[1][1] in "en" ? '=' : (m[1][1] == 'l') == is_register(a) ? '<' : '>'
+            m = match(COMPARISON, i.opcode)
+            x, number = compared_with_number(i)
+            x === nothing && continue
+            # (behind `x >= 2`, `min(x, 2)` is 2)
+            direction = m[1] === nothing ? m[2][2] : m[1][1] in "en" ? '=' : (m[1][1] == 'l') == is_register(first(i.operands)) ? '<' : '>'
             for source in sources(x)
                 push!(get!(() -> Pair{Char,Int}[], comparisons, (source, float_of(number) + 0.0f0)), direction => i.line)
             end
@@ -464,11 +469,69 @@ function equalities_in_two_steps(lines)
     return unique!(sort!(found))
 end
 
-is_limit(i::PTXInstruction) = root(i.opcode) in ("min", "max") && endswith(i.opcode, ".f32")
+# The lines that lead to a comparison whose answer the ranges of its two sides tell, as `cos(x) > 2` is never true, and `x < Inf` is only a question
+# about NaN: the comparison, and the limits and copies that the ranges come from. For an equality no range is wide enough
+function comparisons_out_of_range(lines)
+    found = Set{Int}()
+    for f in read_functions(lines)
+        writers = writers_of_registers(f.instructions)
+        numbers = made_of_numbers(f, writers)
+        # (what `ptxas` knows about an integer isn't followed here, and neither what it makes of numbers alone: NaN is outside of everything)
+        range = ranges_of_registers(f.instructions; of_integers = (NaN32, NaN32), numbers)
+        range_of(o) = is_register(o) ? get(range, o, (-Inf32, Inf32)) : is_float(o) ? (float_of(o), float_of(o)) : (-Inf32, Inf32)
+        for i in f.instructions
+            occursin(COMPARISON, i.opcode) || continue
+            a, b = map(range_of, i.operands)
+            occursin(r"^setp\.(eq|ne)", i.opcode) || !(a[1] < b[2] && b[1] < a[2]) || continue
+            push!(found, i.line)
+            pending = copy(i.operands)
+            while !isempty(pending)
+                for w in get(writers, pop!(pending), ())
+                    (is_limit(w) || negates(w) || !isempty(copied_operands(w)) || all(in(numbers), w.results)) && !(w.line in found) || continue
+                    push!(found, w.line); append!(pending, w.operands)
+                end
+            end
+        end
+    end
+    return sort!(collect(found))
+end
 
-# The registers that limits leave one number for, as `min(max(x, 2), 1)` does, also with copies, choices and more limits on the way. Each
-# register gets the smallest and the largest number that it can have as far as limits tell, from all places where it is written
-function limited_to_one_number(instructions)
+function writers_of_registers(instructions)
+    writers = Dict{String,Vector{PTXInstruction}}()
+    for i in instructions, r in i.results
+        push!(get!(() -> PTXInstruction[], writers, r), i)
+    end
+    return writers
+end
+
+# The registers that get nothing but written numbers, and what is calculated from these alone, on all ways through the code. A choice can depend on anything
+function made_of_numbers(f::PTXFunction, writers)
+    found = setdiff!(Set(keys(writers)), f.opaque)
+    is_number(o) = is_literal(o) || o in found
+    makes(i) = is_pure(i) && all(is_number, root(i.opcode) == "selp" ? i.operands[1:2] : i.operands)
+    while (others = [r for r in found if !all(makes, writers[r])]; !isempty(others))
+        setdiff!(found, others)
+    end
+    return found
+end
+
+is_limit(i::PTXInstruction) = root(i.opcode) in ("min", "max") && endswith(i.opcode, ".f32")
+negates(i::PTXInstruction) = i.opcode in ("neg.f32", "neg.ftz.f32")
+
+# The smallest and the largest result of an instruction, if its operands can be anything
+function range_of_results(i::PTXInstruction, of_integers, numbers)
+    name = root(i.opcode)
+    any(in(numbers), i.results) && return (NaN32, NaN32)
+    name == "cvt" && occursin(r"\.f\d+\.[usb]\d+$", i.opcode) && return of_integers
+    endswith(i.opcode, ".f32") && occursin(".sat.", i.opcode) && return (0f0, 1f0)
+    name in ("sin", "cos", "tanh") && return (-1f0, 1f0)
+    name in ("abs", "ex2", "sqrt", "rsqrt") && return (0f0, Inf32)
+    return (-Inf32, Inf32)
+end
+
+# The smallest and the largest number that each register can have, from all places where it is written, as far as limits, copies and the kind of
+# instruction tell
+function ranges_of_registers(instructions; of_integers = (-Inf32, Inf32), numbers = ())
     anything = (-Inf32, Inf32)
     range = Dict{String,Tuple{Float32,Float32}}()
     only_one(x) = isnan(x) ? anything : (x, x)
@@ -483,14 +546,20 @@ function limited_to_one_number(instructions)
     while true
         before = copy(range)
         for i in instructions
-            passes_on = is_limit(i) || !isempty(copied_operands(i))
-            ranges = map(range_of, is_limit(i) ? i.operands : copied_operands(i))
-            new = !passes_on ? anything : !is_limit(i) ? foldl(together, ranges) : any(isnothing, ranges) ? nothing :
+            limits = is_limit(i)
+            ranges = map(range_of, limits || negates(i) ? i.operands : copied_operands(i))
+            new = isempty(ranges) ? range_of_results(i, of_integers, numbers) : !limits && !negates(i) ? foldl(together, ranges) : any(isnothing, ranges) ? nothing :
+                  negates(i) ? .-reverse(only(ranges)) :
                   (f = root(i.opcode) == "max" ? max : min; (f(ranges[1][1], ranges[2][1]), f(ranges[1][2], ranges[2][2])))
             new === nothing || foreach(r -> range[r] = together(get(range, r, nothing), new), i.results)
         end
-        range == before && break
+        isequal(range, before) && return range
     end
+end
+
+# The registers that limits leave one number for, as `min(max(x, 2), 1)` does, also with copies, choices and more limits on the way
+function limited_to_one_number(instructions)
+    range = ranges_of_registers(instructions)
     return Set(r for i in instructions if is_limit(i) for r in i.results if haskey(range, r) && range[r][1] == range[r][2])
 end
 
@@ -504,10 +573,7 @@ function constants_for_approximates(lines)
     found = Dict{Int,Tuple{Bool,Vector{Int}}}()
     for f in read_functions(lines)
         instructions = reachable_instructions(lines, f)
-        writers = Dict{String,Vector{PTXInstruction}}()
-        for i in instructions, r in i.results
-            push!(get!(() -> PTXInstruction[], writers, r), i)
-        end
+        writers = writers_of_registers(instructions)
         # on some ways: one of those that write a register only needs constants
         limited = limited_to_one_number(instructions)
         sometimes = copy(limited)
