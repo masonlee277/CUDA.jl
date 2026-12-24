@@ -92,7 +92,9 @@ function accessed_ranges(accesses::ArgumentAccesses, arrays)
         range = arrays[place]
         range === nothing && return "parameter $parameter has an array at byte $offset that doesn't know its size"
         start, stop = range
-        start == stop || push!(ranges, (; start, stop, read, written))
+        # (whoever uses an array without elements may mean what lies there)
+        start < stop || return "parameter $parameter has an array at byte $offset that is empty, and its code uses it"
+        push!(ranges, (; start, stop, read, written))
     end
     return ranges
 end

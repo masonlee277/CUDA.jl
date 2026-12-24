@@ -120,6 +120,11 @@ end
     # what is written to report an exception is left out, but no array is
     checked(a, b) = (b[threadIdx().x] = a[threadIdx().x]; return)
     @test accesses(checked, a, b) == [(1, 0, "read"), (2, 0, "written")]
+    # an array that is read by another kind of pointer
+    by_constant_pointer(a, b) = (p = reinterpret(Core.LLVMPtr{Float32,4}, UInt(pointer(a))); @inbounds b[1] = unsafe_load(p); return)
+    @test accesses(by_constant_pointer, a, b) == [(1, 0, "read"), (2, 0, "written")]
+    from_a_number(a, b) = (p = reinterpret(Core.LLVMPtr{Float32,4}, reinterpret(UInt, a[1]) + UInt(threadIdx().x)); @inbounds b[1] = unsafe_load(p); return)
+    @test accesses(from_a_number, CUDA.zeros(Float64, 64), b) isa String
 end
 
 ## which operations wait
@@ -172,6 +177,11 @@ end
     by_pointer(p) = (unsafe_store!(p, 1f0, threadIdx().x); return)
     nowhere = CuPtr{Float32}(UInt(pointer(a)) + 2^45)           # (so a GPU mustn't run it)
     edges, graph = edges_needed(() -> (start(double, a); CUDA.@cuda(threads=32, by_pointer(nowhere)); start(double, c)); run=false)
+    @test edges == [1 => 2, 2 => 3] && length(graph.report.unknown) == 1
+
+    # an array without elements: nobody knows what a kernel means that uses it anyway
+    empty, other = CuArray{Float32}(undef, 0), CUDA.ones(Float32, 64)
+    edges, graph = edges_needed(() -> (start(double, a); start(from_to, empty, other); start(double, c)); run=false)
     @test edges == [1 => 2, 2 => 3] && length(graph.report.unknown) == 1
 
     # nobody else gets it

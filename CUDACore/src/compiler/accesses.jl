@@ -37,9 +37,9 @@ function argument_accesses(@nospecialize(job::CompilerJob), entry::LLVM.Function
         accesses = GPUCompiler.memory_accesses(inst)
         accesses isa String && return first(accesses, 300)
         for (address, read, written) in accesses
-            # (shared memory, constants, the stack, and parameters)
-            address.value_type isa LLVM.PointerType && address.value_type.addrspace in (3, 4, 5, 101) && continue
             origins = GPUCompiler.pointers_of(pointers, address)
+            # (no address leads from shared memory, the stack or the parameters to an array: these have instructions of their own)
+            origins === nothing && address.value_type isa LLVM.PointerType && address.value_type.addrspace in (3, 5, 101) && continue
             origins === nothing && return first("an address that can't be traced: $(lstrip(string(inst)))", 300)
             for origin in origins
                 (origin == exception_record || first(origin) == 0) && continue            # memory of its own
