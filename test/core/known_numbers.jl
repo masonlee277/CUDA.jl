@@ -194,12 +194,14 @@ end
     @test sees(compared("mov.b32 \t%r8, %r2;\n@%p3 bra \t\$L_1;\nmov.b32 \t%r8, %r1;\n\$L_1:", ten))
 end
 
-# What the pass takes for granted, looked at in the machine code. If this fails with a new version of `ptxas`, the version mustn't get into `ASSEMBLERS_LOOKED_AT`
+# What the pass takes for granted, looked at in the machine code. RUN THIS with a new version of `ptxas` before adding it to `ASSEMBLERS_LOOKED_AT`:
+# if it fails, the version mustn't get there
 @testset "what the assembler does with constants" begin
     head = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry kernel(.param .align 4 .b8 kernel_param_0[16], .param .u64 kernel_param_1)\n{\n" *
            ".reg .pred %p<9>;\n.reg .f32 %f<40>;\n.reg .b64 %rd<9>;\nld.param.f32 %f1, [kernel_param_0];\nld.param.f32 %f2, [kernel_param_0+4];\nld.param.u64 %rd1, [kernel_param_1];\nld.global.f32 %f10, [%rd1];\n"
+    text(body) = head * body * "\nrcp.approx.ftz.f32 %f30, %f29;\nst.global.f32 [%rd1+4], %f30;\n\$L_9:\nret;\n}\n"
     function reciprocals(body)      # that are left for the device
-        path = tempname(); write(path * ".ptx", head * body * "\nrcp.approx.ftz.f32 %f30, %f29;\nst.global.f32 [%rd1+4], %f30;\nret;\n}\n")
+        path = tempname(); write(path * ".ptx", text(body))
         run(`$(CUDACore.CUDA_Compiler.ptxas()) --gpu-name sm_90 --output-file $path.cubin $path.ptx`)
         return count("MUFU.RCP", read(`$(CUDACore.CUDA_Compiler.nvdisasm()) --print-code $path.cubin`, String))
     end
@@ -208,6 +210,27 @@ end
     # instructions with loaded operands stay, also if others next to them have the same number written
     @test reciprocals("mul.rn.f32 %f28, %f10, 0f41200000;\nst.global.f32 [%rd1+8], %f28;\nmul.rn.f32 %f29, %f1, %f2;") == 1
     @test reciprocals("setp.gt.f32 %p1, %f10, 0f41200000;\nselp.f32 %f28, 0f41300000, 0f41400000, %p1;\nst.global.f32 [%rd1+8], %f28;\nadd.rn.f32 %f29, %f10, %f1;") == 1
+
+    # Ways on which one number can be left. Whatever the assembler makes of them, the pass has to see each one that it folds
+    ten, infinity = "0f41200000", "0f7F800000"
+    ways = ["a written number" => "mov.f32 %f29, $ten;",
+            "one more constant beside another" => "setp.gt.f32 %p1, %f10, 0f00000000;\nsetp.gt.f32 %p2, %f10, 0f3F000000;\nselp.f32 %f28, %f10, $ten, %p1;\nselp.f32 %f29, %f28, 0f41300000, %p2;",
+            "the same with branches" => "mov.f32 %f29, 0f3F800000;\nsetp.gt.f32 %p1, %f10, 0f00000000;\n@%p1 bra \$L_5;\nmov.f32 %f29, $ten;\nsetp.gt.f32 %p2, %f10, 0fBF800000;\n@%p2 bra \$L_5;\nmov.f32 %f29, %f10;\n\$L_5:",
+            "x >= 10, then min(x, 10)" => "setp.ge.f32 %p1, %f10, $ten;\n@!%p1 bra \$L_9;\nmin.f32 %f29, %f10, $ten;",
+            "x > Inf decides a choice" => "setp.gt.f32 %p1, %f10, $infinity;\nselp.f32 %f29, %f10, 0f41300000, %p1;",
+            "max(x, Inf)" => "max.f32 %f29, %f10, $infinity;",
+            "max(min(x, 10), 10)" => "min.f32 %f28, %f10, $ten;\nmax.f32 %f29, %f28, $ten;",
+            "the same through a copy" => "min.f32 %f28, %f10, $ten;\nmov.f32 %f27, %f28;\nmax.f32 %f29, %f27, $ten;",
+            "x >= 10 and x <= 10" => "setp.ge.f32 %p1, %f10, $ten;\nsetp.le.f32 %p2, %f10, $ten;\nand.pred %p3, %p1, %p2;\n@!%p3 bra \$L_9;\nmov.f32 %f29, %f10;",
+            "x > Inf decides a branch" => "mov.f32 %f29, 0f41300000;\nsetp.gt.f32 %p1, %f10, $infinity;\n@!%p1 bra \$L_5;\nmov.f32 %f29, %f10;\n\$L_5:"]
+    for (way, body) in ways
+        lines = String.(split(text(body), '\n'))
+        @test reciprocals(body) == 1 || !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines))
+        # (and it sees them all, folded or not)
+        @test !isempty(constants_for_approximates(lines)) || !isempty(CUDACore.equalities_in_two_steps(lines))
+    end
+    # A comparison for equality never gets a number of ours: behind `x == 10`, `x` is 10
+    @test !occursin(ten, first(example_with_numbers("setp.eq.f32 \t%p1, %r10, %r1;\nselp.f32 \t%r30, %r10, %r11, %p1;", Dict())))
 end
 
 @testset "limits that leave one number" begin

@@ -587,7 +587,8 @@ const argument_numbers = Ref(false)
 compiles_for_numbers() = argument_numbers[]
 
 # The versions of `ptxas` whose machine code was looked at: what do they do with approximate instructions, and with limits and comparisons
-# that leave one number? The test "what the assembler does with constants" looks again. After it has passed with a new version, add it here
+# that leave one number? Run the test "what the assembler does with constants" (test/core/known_numbers.jl) with a new version, and only add it
+# here if that passes. Until then, no kernel is compiled for its numbers with it
 const ASSEMBLERS_LOOKED_AT = [v"13.5"]
 assembler_was_looked_at(version=compiler_version()) = any(v -> (v.major, v.minor) == (version.major, version.minor), ASSEMBLERS_LOOKED_AT)
 
