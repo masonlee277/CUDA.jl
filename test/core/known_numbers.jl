@@ -119,6 +119,34 @@ end
         rcp.approx.f32 \t%r30, %r11;"""
     @test occursin("@%p1 bra", first(example_with_numbers(body, Dict("%p1" => true))))
     @test !occursin("bra", first(example_with_numbers(body, Dict("%p1" => false))))
+
+    # also if the block that the branch leads to stands behind the end of the kernel, where nothing else leads to
+    behind_the_end = """
+        setp.gt.f32 \t%p1, %r2, %r3;
+        mov.b32 \t%r11, 0f41300000;
+        @%p1 bra \t\$L_2;
+        \$L_1:
+        rcp.approx.f32 \t%r30, %r11;
+        st.global.b32 \t[%rd2], %r30;
+        ret;
+        \$L_2:
+        mov.b32 \t%r11, %r10;
+        bra.uni \t\$L_1;"""
+    @test occursin("@%p1 bra", first(example_with_numbers(behind_the_end, Dict("%p1" => false))))
+    @test !occursin("@%p1 bra", first(example_with_numbers(behind_the_end, Dict("%p1" => true))))
+
+    # what the reader has to see: a statement behind a label or a brace, and braces inside of a function
+    reads(body) = only(read_functions(split(TextOfKnownNumbers.example(body), '\n')))
+    @test !CUDACore.has_one_value(reads("mov.b32 \t%r11, %r1;\n\$L_1: mov.b32 \t%r11, %r10;"), "%r11")
+    @test !CUDACore.has_one_value(reads("{\nmov.b32 \t%r11, %r1;\n} mov.b32 \t%r11, %r10;"), "%r11")
+    @test CUDACore.has_one_value(reads("{\nmov.b32 \t%r11, %r1;\n}\nmov.b32 \t%r12, %r1;"), "%r12")
+    # a branch or an approximate instruction that nobody has read: this kernel gets no numbers
+    for line in ("\$L_1: bra.uni \t\$L_2;", "{ rcp.approx.f32 \t%r11, %r10; mov.b32 \t%r12, %r11; }")
+        @test last(example_with_numbers("mul.rn.f32 \t%r30, %r10, %r2;\n" * line, Dict())) === nothing
+    end
+    @test last(example_with_numbers("mul.rn.f32 \t%r30, %r10, %r2;\n\$L_1:\nbra.uni \t\$L_1;", Dict())) !== nothing
+    with_braces = replace(TextOfKnownNumbers.example("BEGIN\nmov.b32 \t%r11, %r1;\nEND\nmov.b32 \t%r11, %r10;"), "\tBEGIN" => "{", "\tEND" => "}")
+    @test only(read_functions(split(with_braces, '\n'))).definitions["%r11"] == 2
 end
 
 ptx_lines(body) = split("header\n.visible .entry example(\n)\n{\n.reg .b32 %r<40>;\n" * join("\t" .* strip.(split(strip(body), '\n')), '\n') * "\n\tret;\n}\n", '\n')
@@ -176,6 +204,11 @@ end
         allocated(a)
         @test allocated(a) == 0
         # integers: each word of each of them, and none outside of such a type
+        # with devices of different kinds around, no launch has known numbers
+        found = CUDACore.has_other_chips()
+        CUDACore.other_chips[] = true
+        @test argument_bounds(identity, (a, 1.0f0)).numbers == 0
+        CUDACore.other_chips[] = found
         integers(values...) = argument_bounds(identity, (KeptIntegers(values),)).numbers
         @test allunique([integers(1, 0), integers(0, 1), integers(1, 1), integers(1 << 32, 0), integers(1), integers(Int32(1), Int32(0)), integers(1, 0.0f0)])
         @test numbers_by_key[integers(-1, Int32(2), 1.0f0)].values == UInt32[0xffffffff, 0xffffffff, 2, 0x3f800000]

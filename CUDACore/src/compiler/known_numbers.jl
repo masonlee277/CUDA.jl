@@ -12,8 +12,9 @@
 # - no approximate instruction gets a constant as an operand. `x / known` turns into `x * c` with the device's reciprocal of the known
 #   number, but only once the device has compared both for each of the 2^32 numbers that `x` can be.
 #
-# As the instructions with known operands keep reading loaded numbers, `ptxas` can't find a constant on any way through the code that it
-# wasn't given here, see [`constants_for_approximates`](@ref).
+# As the instructions with known operands keep reading loaded numbers, `ptxas` finds no constant for them that it wasn't given here, see
+# [`constants_for_approximates`](@ref). There are ways that this doesn't see: `min(x, 2)` behind `x >= 2`, a comparison with infinity, or
+# three limits in a row. `ptxas` 13.5 makes a constant of none of these, nor of `x` behind `x == 2` (looked at in the machine code).
 
 struct PTXInstruction
     line::Int
@@ -30,6 +31,8 @@ struct PTXFunction
     # how often a register gets a value, and those that take part in something that wasn't understood
     definitions::Dict{String,Int}
     opaque::Set{String}
+    # lines that weren't understood, and that go somewhere else or compute something approximately
+    unclear::Vector{Int}
 end
 
 # instructions that compute a result from their operands, and do nothing else
@@ -45,7 +48,7 @@ is_approximate(opcode) = occursin(".approx", opcode) || occursin(".full", opcode
 is_register(operand) = occursin(r"^%[a-z]+\d+$", operand)
 is_literal(operand) = occursin(r"^(-?\d+U?|-?0[xX][0-9a-fA-F]+U?|0[fF][0-9a-fA-F]{8}|0[dD][0-9a-fA-F]{16})$", operand)
 
-const PTX_STATEMENT = r"^\s*(@!?%\w+\s+)?([a-z][\w.:]*)\s+([^;{}]*|\{[^{}]*\}[^;{}]*);\s*(//.*)?$"
+const PTX_STATEMENT = r"^\s*(@!?%\w+\s+)?([a-z][\w.:]*)(?:\s+([^;{}]*|\{[^{}]*\}[^;{}]*))?;\s*(//.*)?$"      # (`ret;` has no operands)
 const PTX_REGISTER = r"%[a-z]+\d+"
 
 function split_operands(text)
@@ -62,7 +65,7 @@ end
 function read_statement(line, text)
     m = match(PTX_STATEMENT, text)
     m === nothing && return nothing
-    opcode, operands = String(m[2]), split_operands(m[3])
+    opcode, operands = String(m[2]), split_operands(something(m[3], ""))
     guard = m[1] === nothing ? "" : String(m[1])
     root(opcode) in WITHOUT_RESULT && return PTXInstruction(line, guard, opcode, String[], operands)
     results = [String(r.match) for r in eachmatch(PTX_REGISTER, first(operands))]
@@ -71,24 +74,32 @@ end
 
 function read_functions(lines)
     functions = PTXFunction[]
-    name, first_line = "", 0
+    name, first_line, depth = "", 0, 0
     for (n, line) in enumerate(lines)
-        m = match(r"^\s*(?:\.\w+\s+)*\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([\w$]+)", line)
-        m === nothing || (name = String(m[1]))
-        line == "{" && (first_line = n + 1)
-        line == "}" && first_line > 0 && (push!(functions, read_function(name, lines, first_line:n-1)); first_line = 0)
+        code = first(eachsplit(line, "//"))
+        if first_line == 0
+            m = match(r"^\s*(?:\.\w+\s+)*\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([\w$]+)", line)
+            m === nothing || (name = String(m[1]))
+            strip(code) == "{" && !isempty(name) && ((first_line, depth) = (n + 1, 1))
+        else
+            # (inline assembly can have braces of its own, also at the start of a line)
+            depth += count('{', code) - count('}', code)
+            depth <= 0 && (push!(functions, read_function(name, lines, first_line:n-1)); first_line = 0; name = "")
+        end
     end
     return functions
 end
 
 function read_function(name, lines, range)
-    f = PTXFunction(name, range, PTXInstruction[], Dict{String,Int}(), Set{String}())
+    f = PTXFunction(name, range, PTXInstruction[], Dict{String,Int}(), Set{String}(), Int[])
     for n in range
         text = lines[n]
-        (isempty(strip(text)) || occursin(r"^\s*(//|\.reg|\.param|\.loc|\$|[{}])", text)) && !occursin(";.*;", text) && !occursin(r"^\s*\{.*;", text) && continue
+        # (what stands behind a label or a brace on the same line is a statement, too)
+        (isempty(strip(text)) || occursin(r"^\s*(//|\.reg|\.param|\.loc|\$[\w$]+:\s*(//.*)?$|[{}]\s*(//.*)?$)", text)) && !occursin(";.*;", text) && continue
         i = read_statement(n, text)
         if i === nothing
             union!(f.opaque, (m.match for m in eachmatch(PTX_REGISTER, text)))
+            occursin(r"\b(bra|brx|ret|exit|trap)\b|\.approx|\.full", first(eachsplit(text, "//"))) && push!(f.unclear, n)
         else
             push!(f.instructions, i)
             for r in i.results
@@ -190,6 +201,8 @@ function find_known_numbers(asm::String, entry::String, value_of)
     functions = read_functions(lines)
     main = findfirst(f -> f.name == entry, functions)
     main === nothing && return nothing
+    # (nobody knows what a function does with a line in it that isn't understood)
+    all(f -> isempty(f.unclear), functions) || return nothing
     known = [Set{String}() for _ in functions]
     inputs, registers, divisors, divisions, kernels = Vector{UInt32}[], Vector{String}[], Vector{Tuple{String,String}}[], String[], String[]
     loads = Dict(main => known_loads(functions[main], value_of))
@@ -525,6 +538,12 @@ words(x::Union{Int64,UInt64}) = (x % UInt32, (x >>> 32) % UInt32)
 const argument_numbers = Ref(false)
 compiles_for_numbers() = argument_numbers[]
 
+# Whether the devices of this computer are of different kinds. A session has one kernel for all of them, and what one device computes
+# doesn't have to be what another one does. (Asked at the launch, and not when compiling: the kernel could come from the disk)
+const other_chips = Ref{Union{Nothing,Bool}}(nothing)
+@inline has_other_chips() = (found = other_chips[]; found === nothing ? look_for_other_chips() : found)
+@noinline look_for_other_chips() = other_chips[] = functional() && !allequal(name(device) for device in devices())
+
 has_fields(::Type{T}) where {T} = isbitstype(T) && !(T <: Core.LLVMPtr) && !(T <: Ptr) && fieldcount(T) > 0
 
 # A hash of the numbers in the arguments, or 0 if there are none
@@ -547,7 +566,7 @@ const numbers_lock = ReentrantLock()
 const last_numbers = Ref(NumbersOfLaunch(0, UInt32[]))
 
 @inline function known_numbers(f, args)
-    compiles_for_numbers() || return UInt64(0)
+    compiles_for_numbers() && !has_other_chips() || return UInt64(0)
     key = add_key(number_key(f), _combine_fields(number_key, args))
     key === UInt64(0) && return key
     numbers = last_numbers[]
@@ -702,10 +721,6 @@ is_worse(new, old) = new.warps < old.warps || new.instructions > old.instruction
 # Whether `ptxas` may still fuse a product with a sum: with a number in one of them it could choose otherwise
 rounds_as_it_likes(asm) = occursin(r"(?<![\w.$%])(?:add|sub|mul|mad)(?:\.(?:ftz|sat))*\.f(?:32|64)\s", asm)
 
-# Whether the devices of this computer are of different kinds. A session has one kernel for all of them, and what one device computes
-# doesn't have to be what another one does
-has_other_chips() = functional() && !allequal(name(device) for device in devices())
-
 """
     with_known_numbers(job, ptx) -> (asm, final)
 
@@ -714,7 +729,7 @@ be asked first and there is none: then it is the kernel's own code, too.
 """
 function with_known_numbers(@nospecialize(job::CompilerJob), asm::String, entry::String, words)
     isempty(words) && return asm, true
-    (rounds_as_it_likes(asm) || has_other_chips()) && return asm, true
+    rounds_as_it_likes(asm) && return asm, true
     found = find_known_numbers(asm, entry, (parameter, byte) -> get(words, (parameter, byte), nothing))
     found === nothing && return asm, true
     file, _ = run_ptxas(job, found.question.asm, String[])
