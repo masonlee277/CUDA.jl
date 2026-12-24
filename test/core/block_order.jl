@@ -191,7 +191,7 @@ end
     end
     if CUDACore.has_disassembler()
         for (loop, others, little) in ((false, 14000, true), (false, 6000, false), (true, 14000, false))
-            file = CUDACore.run_ptxas(job_with(maxregs=32), spilling(loop, others), String[])
+            file, _ = CUDACore.run_ptxas(job_with(maxregs=32), spilling(loop, others), String[])
             machine = CUDACore.disassembled(file)
             @test occursin("STL", machine) && spills_little(machine) == little
             rm(file)

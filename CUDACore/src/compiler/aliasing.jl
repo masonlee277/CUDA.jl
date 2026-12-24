@@ -633,7 +633,7 @@ end
     n = fieldcount(T)
     # only the fields that `_alias_leaves` and `_integer_leaves` look at
     fields = filter(i -> isconcretetype(fieldtype(T, i)), 1:n)
-    combine = f === typeof(pointer_displacement) ? :+ : :max
+    combine = f === typeof(pointer_displacement) ? :+ : f in (typeof(number_key), typeof(key_of_numbers), typeof(key_of_all)) ? :add_key : :max
     if n > 1 && length(fields) == n && allequal(fieldtype(T, i) for i in 1:n)
         return quote
             largest = f(getfield(x, 1))
@@ -662,7 +662,7 @@ The strongest bounds that hold for a converted callable and its converted argume
     bits = 64 - leading_zeros(distance + 1 << 24)
     reach = bits > MAX_ARGUMENT_REACH ? 0x00 : max(bits % UInt8, MIN_ARGUMENT_REACH)
     magnitude = max(_integer_magnitude(f), _combine_fields(_integer_magnitude, args))
-    return ArgumentBounds(reach, magnitude <= 1 << 30)
+    return ArgumentBounds(reach, magnitude <= 1 << 30, known_numbers(f, args))
 end
 
 # the bounds to compile a kernel for when its arguments aren't known yet
@@ -673,7 +673,8 @@ default_argument_bounds() =
 # arguments of which `actual` ones hold. what it wasn't compiled to assume stays that way.
 @inline function weaken(compiled::ArgumentBounds, actual::ArgumentBounds)
     reach = compiled.reach == 0 || actual.reach == 0 ? 0x00 : max(compiled.reach, actual.reach)
-    return ArgumentBounds(reach, compiled.small_integers & actual.small_integers)
+    return ArgumentBounds(reach, compiled.small_integers & actual.small_integers,
+                          compiled.numbers === actual.numbers ? compiled.numbers : UInt64(0))
 end
 
 function GPUCompiler.kernel_argument_reach(@nospecialize(job::CUDAKernelJob))

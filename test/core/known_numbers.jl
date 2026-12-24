@@ -1,0 +1,309 @@
+using CUDACore: argument_bounds, argument_numbers, ask_device, constant_numbers, constants_for_approximates, find_known_numbers, is_approximate, known_numbers,
+                last_numbers, numbers_by_key, NumbersOfLaunch, put_known_numbers, read_functions
+
+# parameters that say so, and the same ones in a type that doesn't
+struct KeptParameters{T}
+    divisor::Float32
+    exponent::Float32
+    limits::Tuple{Float32,Float32}
+    factor::Float32
+    option::Float32
+    more::T
+end
+struct OtherParameters
+    kept::NTuple{6,Float32}
+end
+CUDACore.constant_numbers(::Type{<:KeptParameters}) = true
+
+# integers count only in a type that says so, also inside of one whose numbers are kept
+struct KeptIntegers{T}
+    values::T
+end
+CUDACore.constant_integers(::Type{<:KeptIntegers}) = true
+
+# the code that the pass makes from PTX code, with answers in place of a device
+module TextOfKnownNumbers
+    header = """
+    .version 8.0
+    .target sm_90
+    .address_size 64
+    .visible .entry example(
+    .param .u64 example_param_0,
+    .param .align 4 .b8 example_param_1[24]
+    )
+    {
+    .reg .pred %p<9>;
+    .reg .b32 %r<40>;
+    .reg .b64 %rd<4>;
+    \tmov.b64 \t%rd1, example_param_1;
+    \tld.param.b32 \t%r1, [%rd1];
+    \tld.param.v2.b32 \t{%r2, %r3}, [example_param_1+4];
+    \tld.param.b64 \t%rd2, [example_param_0];
+    \tld.global.b32 \t%r10, [%rd2];
+    """
+    example(body) = header * join("\t" .* strip.(split(strip(body), '\n')), '\n') * "\n\tst.global.b32 \t[%rd2], %r30;\n\tret;\n}\n"
+    numbers = Dict((1, 0) => 273.16f0, (1, 4) => 2.0f0, (1, 8) => 0.5f0)
+    value_of(parameter, byte) = haskey(numbers, (parameter, byte)) ? reinterpret(UInt32, numbers[(parameter, byte)]) : nothing
+end
+
+function example_with_numbers(body, results; differ=UInt64[0])
+    asm = TextOfKnownNumbers.example(body)
+    found = find_known_numbers(asm, "example", TextOfKnownNumbers.value_of)
+    found === nothing && return asm, found
+    words = UInt32[get(results, r, 0) isa Bool ? get(results, r, 0) : reinterpret(UInt32, Float32(get(results, r, 0))) for r in found.question.registers[1]]
+    for (_, r) in found.question.divisors[1]
+        append!(words, reinterpret(UInt32, [273.16f0, 0.00366085791f0]))
+    end
+    return put_known_numbers(found, [(words, fill(differ[1], length(found.question.divisors[1])))]), found
+end
+
+@testset "known numbers in PTX code" begin
+    # what depends on nothing else is asked, and used
+    asm, found = example_with_numbers("""
+        mul.rn.f32 \t%r11, %r2, %r3;
+        rcp.approx.f32 \t%r12, %r1;
+        fma.rn.f32 \t%r30, %r10, %r11, %r12;""", Dict("%r11" => 1, "%r12" => 0.25))
+    @test found.question.registers[1] == ["%r11", "%r12"]
+    @test occursin("fma.rn.f32 \t%r30, %r10, 0f3F800000, 0f3E800000;", asm)
+    @test occursin("rcp.approx.f32 \t%r12, %r1;", asm)     # (with the loaded number)
+    @test occursin("rcp.approx.f32 \t%r12, %r1;", found.question.asm) && occursin("ld.global.b32 %r1,", found.question.asm)
+
+    # a division by a known number is a product, if the device says that it is the same
+    division = "div.approx.f32 \t%r30, %r10, %r1;"
+    @test occursin("mul.rn.f32 \t%r30, %r10, 0f$(uppercase(string(reinterpret(UInt32, 0.00366085791f0); base=16)));", first(example_with_numbers(division, Dict())))
+    @test occursin(division, first(example_with_numbers(division, Dict(); differ=UInt64[1])))
+    # with a loaded number, or with none at all, nothing changes
+    @test occursin("div.approx.f32 \t%r30, %r1, %r10;", first(example_with_numbers("div.approx.f32 \t%r30, %r1, %r10;", Dict())))
+    @test example_with_numbers("add.rn.f32 \t%r30, %r10, %r10;", Dict())[1] == TextOfKnownNumbers.example("add.rn.f32 \t%r30, %r10, %r10;")
+
+    # a sum or a product that `ptxas` may still fuse
+    @test CUDACore.rounds_as_it_likes("\tadd.f32 \t%r1, %r2, %r3;") && CUDACore.rounds_as_it_likes("\tmul.ftz.f32 \t%r1, %r2, %r3;")
+    @test !CUDACore.rounds_as_it_likes("\tadd.rn.f32 \t%r1, %r2, %r3;\n\tfma.rn.f32 \t%r1, %r2, %r3, %r4;\n\tadd.s32 \t%r1, %r2, %r3;")
+
+    # approximate instructions don't meet a constant behind a choice, though everything else gets its numbers
+    asm, _ = example_with_numbers("""
+        setp.lt.f32 \t%p1, %r10, %r2;
+        selp.f32 \t%r11, %r2, %r10, %p1;
+        rcp.approx.f32 \t%r12, %r11;
+        mul.rn.f32 \t%r30, %r12, %r3;""", Dict())
+    @test occursin("selp.f32 \t%r11, %r2, %r10, %p1;", asm) && occursin("mul.rn.f32 \t%r30, %r12, 0f3F000000;", asm)
+    @test isempty(constants_for_approximates(split(asm, '\n')))
+
+    # nor behind an equality, after which `%r10` is a constant
+    @test occursin("setp.eq.f32 \t%p1, %r10, %r2;", first(example_with_numbers("setp.eq.f32 \t%p1, %r10, %r2;\nselp.f32 \t%r30, %r10, %r3, %p1;", Dict())))
+
+    # a comparison of known numbers leaves one way
+    options(result) = first(example_with_numbers("""
+        setp.gt.f32 \t%p1, %r2, %r3;
+        mov.b32 \t%r30, %r10;
+        @%p1 bra \t\$L_1;
+        mul.rn.f32 \t%r30, %r10, %r10;
+        \$L_1:
+        selp.f32 \t%r30, %r30, %r10, %p1;""", Dict("%p1" => result)))
+    @test occursin("\tbra \t\$L_1;", options(true)) && !occursin("bra", options(false))
+    @test occursin("mov.f32 \t%r30, %r30;", options(true)) && occursin("mov.f32 \t%r30, %r10;", options(false))
+
+    # an integer that turns into a number
+    asm, found = example_with_numbers("""
+        cvt.rn.f32.s32 \t%r11, %r2;
+        mul.rn.f32 \t%r30, %r10, %r11;""", Dict("%r11" => 1))
+    @test found.question.registers[1] == ["%r11"] && occursin("mul.rn.f32 \t%r30, %r10, 0f3F800000;", asm)
+
+    # but it stays if an approximate instruction had only a constant then
+    body = """
+        setp.gt.f32 \t%p1, %r2, %r3;
+        mov.b32 \t%r11, 0f40400000;
+        @%p1 bra \t\$L_1;
+        mov.b32 \t%r11, %r10;
+        \$L_1:
+        rcp.approx.f32 \t%r30, %r11;"""
+    @test occursin("@%p1 bra", first(example_with_numbers(body, Dict("%p1" => true))))
+    @test !occursin("bra", first(example_with_numbers(body, Dict("%p1" => false))))
+
+    # also if the block that the branch leads to stands behind the end of the kernel, where nothing else leads to
+    behind_the_end = """
+        setp.gt.f32 \t%p1, %r2, %r3;
+        mov.b32 \t%r11, 0f41300000;
+        @%p1 bra \t\$L_2;
+        \$L_1:
+        rcp.approx.f32 \t%r30, %r11;
+        st.global.b32 \t[%rd2], %r30;
+        ret;
+        \$L_2:
+        mov.b32 \t%r11, %r10;
+        bra.uni \t\$L_1;"""
+    @test occursin("@%p1 bra", first(example_with_numbers(behind_the_end, Dict("%p1" => false))))
+    @test !occursin("@%p1 bra", first(example_with_numbers(behind_the_end, Dict("%p1" => true))))
+
+    # a number of ours isn't the second one of two that an approximate instruction can meet, either
+    beside_another = """
+        setp.gt.f32 \t%p1, %r10, 0f41200000;
+        setp.lt.f32 \t%p2, %r10, 0f40A00000;
+        selp.f32 \t%r11, 0f41300000, %r10, %p1;
+        selp.f32 \t%r12, %r2, %r11, %p2;
+        rcp.approx.f32 \t%r30, %r12;"""
+    @test first(example_with_numbers(beside_another, Dict())) == TextOfKnownNumbers.example(beside_another)
+    # (without the approximate instruction, it gets there)
+    @test occursin("selp.f32 \t%r12, 0f40000000, %r11, %p2;", first(example_with_numbers(replace(beside_another, "rcp.approx.f32 \t" => "abs.f32 \t"), Dict())))
+
+    # what the reader has to see: a statement behind a label or a brace, and braces inside of a function
+    reads(body) = only(read_functions(split(TextOfKnownNumbers.example(body), '\n')))
+    @test !CUDACore.has_one_value(reads("mov.b32 \t%r11, %r1;\n\$L_1: mov.b32 \t%r11, %r10;"), "%r11")
+    @test !CUDACore.has_one_value(reads("{\nmov.b32 \t%r11, %r1;\n} mov.b32 \t%r11, %r10;"), "%r11")
+    @test CUDACore.has_one_value(reads("{\nmov.b32 \t%r11, %r1;\n}\nmov.b32 \t%r12, %r1;"), "%r12")
+    # a branch or an approximate instruction that nobody has read: this kernel gets no numbers
+    for line in ("\$L_1: bra.uni \t\$L_2;", "{ rcp.approx.f32 \t%r11, %r10; mov.b32 \t%r12, %r11; }")
+        @test last(example_with_numbers("mul.rn.f32 \t%r30, %r10, %r2;\n" * line, Dict())) === nothing
+    end
+    @test last(example_with_numbers("mul.rn.f32 \t%r30, %r10, %r2;\n\$L_1:\nbra.uni \t\$L_1;", Dict())) !== nothing
+    with_braces = replace(TextOfKnownNumbers.example("BEGIN\nmov.b32 \t%r11, %r1;\nEND\nmov.b32 \t%r11, %r10;"), "\tBEGIN" => "{", "\tEND" => "}")
+    @test only(read_functions(split(with_braces, '\n'))).definitions["%r11"] == 2
+end
+
+ptx_lines(body) = split("header\n.visible .entry example(\n)\n{\n.reg .b32 %r<40>;\n" * join("\t" .* strip.(split(strip(body), '\n')), '\n') * "\n\tret;\n}\n", '\n')
+
+@testset "equal in two steps" begin
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ltu.f32 \t%p2, %r1, 0f43889333;")) == []
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ge.f32 \t%p2, %r1, 0f43889333;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.leu.f32 \t%p2, 0f43889333, %r1;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.eq.f32 \t%p1, %r1, 0f43889333;\nsetp.lt.f32 \t%p2, %r1, 0f43889333;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ge.f32 \t%p2, %r2, 0f43889333;\nsetp.ge.f32 \t%p3, %r1, 0f43889334;")) == []
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f00000000;\nsetp.ge.f32 \t%p2, %r1, 0f80000000;")) == [6, 7]      # 0 and -0
+    # a limit beside a comparison with the same number, and infinity
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.ge.f32 \t%p1, %r1, 0f40000000;\nmin.f32 \t%r2, %r1, 0f40000000;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.ge.f32 \t%p1, %r1, 0f40000000;\nmin.f32 \t%r2, %r1, 0f40000001;\nmin.f32 \t%r3, %r1, 0f40000001;")) == []
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.geu.f32 \t%p1, %r1, 0f7F800000;")) == [6]
+end
+@testset "limits that leave one number" begin
+    limited(a, b, first = "max", second = "min") = constants_for_approximates(ptx_lines("$first.f32 \t%r2, %r1, $a;\n$second.f32 \t%r3, %r2, $b;\nrcp.approx.f32 \t%r4, %r3;"))
+    @test isempty(limited("0f3F800000", "0f40000000"))             # between 1 and 2
+    @test limited("0f40000000", "0f3F800000") == Dict(8 => (false, [6, 7, 8]))
+    @test limited("0f40000000", "0f40000000") == Dict(8 => (false, [6, 7, 8]))
+    @test isempty(limited("0f40000000", "0f3F800000", "min", "max")) && !isempty(limited("0f3F800000", "0f40000000", "min", "max"))
+end
+
+@testset "bytes of machine code" begin
+    # (a comment of 160,000 characters is in the file, and not in the code)
+    asm(body) = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry example(.param .u64 out)\n{\n.reg .b32 %r<9>;\n.reg .b64 %rd<2>;\nld.param.u64 %rd1, [out];\nmov.u32 %r1, %tid.x;\n$body\nst.global.u32 [%rd1], %r1;\nret;\n}\n"
+    function code(text)
+        path = tempname(); write(path * ".ptx", text)
+        run(`$(CUDACore.CUDA_Compiler.ptxas()) --gpu-name sm_90 --output-file $path.cubin $path.ptx`)
+        CUDACore.bytes_of_code(read(path * ".cubin"))
+    end
+    short, long = code(asm("")), code(asm(join(("mul.lo.u32 %r1, %r1, %r1;" for _ in 1:64), '\n')))
+    @test short > 0 && short % 16 == 0 && long - short >= 64 * 16
+    @test code(asm("") * "\n//" * "x"^160_000) == short
+end
+
+@testset "the numbers of a launch" begin
+    before = argument_numbers[]
+    try
+        a = KeptParameters(273.16f0, 0.3f0, (1.0f0, 9.0f0), 0.1f0, 0.0f0, nothing)
+        b = KeptParameters(273.16f0, 0.3f0, (9.0f0, 1.0f0), 0.1f0, 0.0f0, nothing)
+        other = OtherParameters((273.16f0, 0.3f0, 1.0f0, 9.0f0, 0.1f0, 0.0f0))
+        argument_numbers[] = false
+        @test argument_bounds(identity, (a,)).numbers == 0
+        argument_numbers[] = true
+        @test argument_bounds(identity, (other, 1.0f0)).numbers == 0
+        key = argument_bounds(identity, (a, 1.0f0)).numbers
+        @test key != 0 && key == argument_bounds(identity, (a, 2.0f0)).numbers
+        @test key != argument_bounds(identity, (b, 1.0f0)).numbers
+        # each order of each number counts, also in fields of other types
+        orders = [KeptParameters(x[1], x[2], (x[3], x[4]), x[5], x[6], (x[7], x[8])) for x in (circshift(Float32.(1:8), n) for n in 0:7)]
+        swapped = [KeptParameters(x[1], x[2], (x[3], x[4]), x[5], x[6], (x[7], x[8])) for n in 1:7 for x in ([Float32.(1:n-1); n + 1.0f0; Float32(n); Float32.(n+2:8)],)]
+        @test allunique(argument_bounds(identity, (p,)).numbers for p in [orders; swapped])
+        @test numbers_by_key[key].values == reinterpret(UInt32, [273.16f0, 0.3f0, 1.0f0, 9.0f0, 0.1f0, 0.0f0])
+        @test known_numbers(identity, ((; nested=(a, 3.0f0)),)) != 0
+        known_numbers(identity, (a,))
+        allocated(p) = @allocated known_numbers(identity, (p,))
+        allocated(a)
+        @test allocated(a) == 0
+        # integers: each word of each of them, and none outside of such a type
+        # with devices of different kinds around, no launch has known numbers
+        found = CUDACore.has_other_chips()
+        CUDACore.other_chips[] = true
+        @test argument_bounds(identity, (a, 1.0f0)).numbers == 0
+        CUDACore.other_chips[] = found
+        integers(values...) = argument_bounds(identity, (KeptIntegers(values),)).numbers
+        @test allunique([integers(1, 0), integers(0, 1), integers(1, 1), integers(1 << 32, 0), integers(1), integers(Int32(1), Int32(0)), integers(1, 0.0f0)])
+        @test numbers_by_key[integers(-1, Int32(2), 1.0f0)].values == UInt32[0xffffffff, 0xffffffff, 2, 0x3f800000]
+        @test argument_bounds(identity, (1, (2, Int32(3)))).numbers == 0
+        with_integers = KeptParameters(273.16f0, 0.3f0, (1.0f0, 9.0f0), 0.1f0, 0.0f0, (KeptIntegers(7), 8))
+        @test numbers_by_key[argument_bounds(identity, (with_integers,)).numbers].values == [reinterpret(UInt32, [273.16f0, 0.3f0, 1.0f0, 9.0f0, 0.1f0, 0.0f0]); 7; 0]
+        # a hash with the numbers of somebody else is an error, and not a wrong result
+        try
+            numbers_by_key[key] = NumbersOfLaunch(key, reinterpret(UInt32, [273.16f0, 0.3f0, 9.0f0, 1.0f0, 0.1f0, 0.0f0]))
+            last_numbers[] = NumbersOfLaunch(0, UInt32[])
+            @test_throws "the same hash" known_numbers(identity, (a, 1.0f0))
+            @test known_numbers(identity, (b, 1.0f0)) != 0
+        finally
+            delete!(numbers_by_key, key)
+            last_numbers[] = NumbersOfLaunch(0, UInt32[])
+        end
+    finally
+        argument_numbers[] = before
+    end
+end
+
+function with_parameters!(out, x, p)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    @inbounds if i <= length(x)
+        a = x[i]
+        b = clamp(a, p.limits[1], p.limits[2])
+        c = p.option > 0 ? exp(a) : @fastmath(a / p.divisor)
+        out[i] = c + @fastmath(sqrt(b)) * exp(p.exponent * p.factor) + @fastmath(inv(p.divisor)) * b + @fastmath(p.factor / b)
+    end
+    return
+end
+
+function with_fractions!(out, x, kept)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    @inbounds if i <= length(x)
+        a, b = x[i], x[length(x) - i + 1]
+        out[i] = sum(map(f -> (f * a + (1 - f) * b) * a, kept.values))
+    end
+    return
+end
+
+@testset "kernels with known numbers" begin
+    before = argument_numbers[]
+    try
+        x = CuArray(reinterpret(Float32, rand(UInt32, 1 << 16)))
+        results(on, p) = (argument_numbers[] = on; out = similar(x); @cuda(threads=256, blocks=256, with_parameters!(out, x, p)); reinterpret(UInt32, Array(out)))
+        same(a, b) = all(i -> a[i] == b[i] || (isnan(reinterpret(Float32, a[i])) && isnan(reinterpret(Float32, b[i]))), eachindex(a, b))
+        parameters(divisor, option=0.0f0) = KeptParameters(divisor, 0.3f0, (0.7f0, 9.1f0), 0.1f0, option, nothing)
+        for p in (parameters(273.16f0), parameters(67.0f0, 1.0f0), parameters(3.0f0))
+            @test same(results(false, p), results(true, p))
+        end
+        # (and a number is really in the code: the reciprocal of 3 in place of a division)
+        code(on) = (argument_numbers[] = on; out = similar(x); p = parameters(3.0f0);
+                    sprint(io -> CUDA.@device_code_ptx io=io @cuda(threads=256, blocks=256, with_parameters!(out, x, p))))
+        by_a_third = r"mul\.rn\.f32\s+%r\d+, %r\d+, 0f3EAAAA"
+        @test occursin(by_a_third, code(true)) && !occursin(by_a_third, code(false))
+
+        # integers that choose between two terms
+        for parts in ((1, 1, 0), (0, Int32(1), 1), (1, 0, 2))
+            sums(on) = (argument_numbers[] = on; out = similar(x); @cuda(threads=256, blocks=256, with_fractions!(out, x, KeptIntegers(parts))); reinterpret(UInt32, Array(out)))
+            @test same(sums(false), sums(true))
+        end
+
+        # two models with other parameters, stepped in turns: each launch gets its own numbers
+        models = (parameters(273.16f0), parameters(67.0f0), parameters(3.0f0, 1.0f0))
+        right = map(p -> results(false, p), models)
+        @test all(same(results(true, models[n]), right[n]) for _ in 1:3 for n in eachindex(models))
+
+        # launched with other numbers than it was compiled for, a kernel loads them, and is compiled once more for that
+        argument_numbers[] = true
+        out = similar(x)
+        kernel = @cuda launch=false with_parameters!(out, x, parameters(5.0f0))
+        compiled = CUDACore.compile_stats.compile_count
+        for divisor in (5.0f0, 6.0f0, 7.0f0, 8.0f0)
+            kernel(out, x, parameters(divisor); threads=256, blocks=256)
+            @test same(reinterpret(UInt32, Array(out)), results(false, parameters(divisor)))
+            argument_numbers[] = true
+        end
+        @test CUDACore.compile_stats.compile_count <= compiled + 3
+    finally
+        argument_numbers[] = before
+    end
+end
