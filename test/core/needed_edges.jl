@@ -354,3 +354,38 @@ end
         @test map(Array, arrays) == right
     end
 end
+
+@testset "the size of a launch" begin
+    # A small kernel sets how many blocks a launch has (see `launch_for_entries`). It touches no memory of that launch, so only the
+    # size, written down as memory of its own, says that the launch has to wait for it
+    entries, list, visited = CuArray(Int32[3]), CUDA.zeros(Int32, 64), CUDA.zeros(Float32, 64)
+    range(a; read=false, written=false) = (; start=UInt(pointer(a)), stop=UInt(pointer(a)) + UInt(sizeof(a)), read, written)
+    launched(uses...) = CapturedLaunch(C_NULL, [], used_memory([uses...]))
+    # the launch at `node`, and behind it the kernel that sets its size: that's how they are launched
+    function pair(node; visits=launched(range(list; read=true), range(visited; written=true)))
+        launches = Any[visits, CapturedLaunch(C_NULL, [], "it calls the driver's library")]
+        CUDACore.write_down_size!(launches, CUDACore.CUgraphNode(UInt(node)), entries)
+        return launches
+    end
+    function edges(launches)
+        places = Places(Iterators.flatten(l.uses for l in launches if l.uses isa Vector))
+        return needed_edges([GraphOperation(places, "", l.uses) for l in launches])
+    end
+
+    small, visits = launches = pair(0x1230)
+    @test any(use -> use.read && use.stop - use.start == 1, visits.uses)
+    @test edges(launches) == [(1, 2)]
+    # planted: the size gone from one of both. Then nothing would keep the launch from starting too early
+    without_size(l) = CapturedLaunch(l.handle, l.numbers, filter(use -> use.start != 0x1230, l.uses))
+    @test isempty(edges([without_size(small), visits]))
+    @test isempty(edges([small, without_size(visits)]))
+
+    # the small kernel waits for whoever writes the length, and whoever writes it next waits for the small kernel
+    fills = launched(range(entries; written=true))
+    @test edges([fills, launches..., fills]) == [(1, 2), (2, 3), (2, 4)]
+    # two launches have two sizes. (Here, they visit different lists)
+    other = launched(range(CUDA.zeros(Float32, 64); written=true))
+    @test edges([launches; pair(0x4560; visits=other)]) == [(1, 2), (3, 4)]
+    # what isn't known of the launch stays unknown
+    @test last(pair(0x1230; visits=CapturedLaunch(C_NULL, [], "for some reason"))).uses == "for some reason"
+end
