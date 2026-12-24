@@ -135,6 +135,7 @@ include("compiler/group_order.jl")
 include("compiler/compilation.jl")
 include("compiler/host_aliased_arg.jl")  # used by generated functions in the next file
 include("compiler/execution.jl")
+include("compiler/known_numbers.jl")
 include("compiler/aliasing.jl")
 include("compiler/exceptions.jl")
 

@@ -50,19 +50,22 @@ function normalize_clustersize(clustersize)
 end
 
 """
-    ArgumentBounds(reach, small_integers)
+    ArgumentBounds(reach, small_integers, numbers=0)
 
-What a kernel is compiled to assume about the magnitude of its arguments:
+What a kernel is compiled to assume about its arguments:
 
 - every access to a device array is less than `2^reach - 2^24` bytes away from the pointer that
   the array holds, unless `reach` is 0 (see `GPUCompiler.kernel_argument_reach`);
 - with `small_integers`, every `Int64` is between `-2^30` and `2^30`
-  (see `GPUCompiler.kernel_argument_small_integers`).
+  (see `GPUCompiler.kernel_argument_small_integers`);
+- the numbers that never change have the values that this hash of them stands for, unless it is 0 (see [`constant_numbers`](@ref)).
 """
 struct ArgumentBounds
     reach::UInt8
     small_integers::Bool
+    numbers::UInt64
 end
+ArgumentBounds(reach, small_integers) = ArgumentBounds(reach, small_integers, 0)
 ArgumentBounds() = ArgumentBounds(0x00, false)
 
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
@@ -94,6 +97,7 @@ function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.alias_l2_256b, h)
     h = hash(params.argument_bounds.reach, h)
     h = hash(params.argument_bounds.small_integers, h)
+    h = hash(params.argument_bounds.numbers, h)
 
     return h
 end
@@ -106,6 +110,7 @@ const SWITCHES = Ref(zero(UInt))
 function read_switches!()
     SWITCHES[] = hash(GPUCompiler.default_disabled())
     ARGUMENT_BOUNDS[] = GPUCompiler.is_enabled("F56")
+    argument_numbers[] = GPUCompiler.is_enabled("F181") && "F181" in GPUCompiler.listed_names("AEOLUS_INFRA_ENABLE")
     return
 end
 
@@ -150,6 +155,7 @@ noted otherwise:
 - `store(job, results)`: keep the results of a compilation. The job may be looked up again.
 - `assemble(f, job, asm, needs_cudadevrt) -> Vector{UInt8}`: the image for the PTX code `asm`,
   calling `f()` to run `ptxas` and `nvlink`. Called without the lock.
+- `ask(job, image, question)`, optional: what `ask_device(image, question)` returns, now or earlier. Called without the lock.
 """
 const KERNEL_CACHE = Ref{Any}(nothing)
 
@@ -629,7 +635,8 @@ device_compatible_layout(@nospecialize(T)) =
 # compile to executable machine code
 function compile(@nospecialize(job::CompilerJob))
     ptx = emit_ptx(job)
-    image = assemble(job, ptx.asm, ptx.needs_cudadevrt)
+    asm, _ = with_known_numbers(job, ptx.asm, ptx.entry, ptx.known_words)
+    image = assemble(job, asm, ptx.needs_cudadevrt)
     return (; image, ptx.entry, ptx.relocations, ptx.exception_sites, ptx.param_spill,
               ptx.levels_in_use)
 end
@@ -639,7 +646,8 @@ const PTXResult = @NamedTuple{asm::String, entry::String,
                               exception_sites::Vector{GPUCompiler.ExceptionSite},
                               param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan},
                               levels_in_use::UInt32,
-                              needs_cudadevrt::Bool}
+                              needs_cudadevrt::Bool,
+                              known_words::Dict{Tuple{Int,Int},UInt32}}
 
 # functions that `ptxas` provides, so that they don't have to be linked
 const functions_of_ptxas = ("vprintf", "malloc", "free", "__assertfail")
@@ -682,7 +690,8 @@ function emit_ptx(@nospecialize(job::CompilerJob))
         end
 
         PTXResult((asm, meta.entry.name, relocs, meta.exception_sites,
-                   meta.param_spill, levels_in_use(ir), needs_cudadevrt))
+                   meta.param_spill, levels_in_use(ir), needs_cudadevrt,
+                   known_words(job, meta.entry, meta.param_spill)))
     end
     try
         # (calls in another world aren't inferred)
@@ -755,7 +764,7 @@ function with_next_limit(@nospecialize(job::CompilerJob), asm::String, log::Abst
     return replace(asm, r"\.maxnreg\s+\d+" => next === nothing ? "" : ".maxnreg $(NEXT_LIMITS[next])")
 end
 
-# run `ptxas` on PTX code. returns the file with the machine code.
+# run `ptxas` on PTX code. returns the file with the machine code, and what `ptxas` says about it.
 function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector{String})
     # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
     ptx_input = tempname(cleanup=false) * ".ptx"
@@ -800,7 +809,7 @@ function run_ptxas(@nospecialize(job::CompilerJob), asm::String, options::Vector
         rm(ptxas_output; force=true)
         return run_ptxas(job, with_more, options)
     end
-    return ptxas_output
+    return ptxas_output, log
 end
 
 function ptxas_options(@nospecialize(job::CompilerJob), rdc::Bool)
@@ -859,7 +868,7 @@ function GPUCompiler.machine_code(@nospecialize(job::AnyCUDAJob), asm::String)
     params = job.config.params
     key = (asm, options, params.ptxas_flags, cpu_name(params.sm), compiler_version())
     return kept_machine_code(key) do
-        cubin = run_ptxas(job, asm, options)
+        cubin, _ = run_ptxas(job, asm, options)
         try
             read(`$nvdisasm --print-code --print-line-info-ptx $cubin`, String)
         finally
@@ -878,7 +887,7 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     ptxas_opts = ptxas_options(job, rdc)
     nvlink_opts = job.config.debug_level >= 2 ? ["--debug"] : String[]
 
-    ptxas_output = run_ptxas(job, asm, ptxas_opts)
+    ptxas_output, _ = run_ptxas(job, asm, ptxas_opts)
 
     # link device libraries, if necessary
     #
@@ -1011,10 +1020,11 @@ end
         unlock(cufunction_lock)
         cache = active_kernel_cache()
         t0 = time_ns()
-        image = try
-            run_tools() = assemble(job, ptx.asm, ptx.needs_cudadevrt)
-            cache === nothing ? run_tools() :
-                cache.assemble(run_tools, job, ptx.asm, ptx.needs_cudadevrt)::Vector{UInt8}
+        image, final = try
+            asm, final = with_known_numbers(job, ptx.asm, ptx.entry, ptx.known_words)
+            run_tools() = assemble(job, asm, ptx.needs_cudadevrt)
+            (cache === nothing ? run_tools() :
+                cache.assemble(run_tools, job, asm, ptx.needs_cudadevrt)::Vector{UInt8}), final
         finally
             # (not counting the wait for the lock)
             compile_time += time_ns() - t0
@@ -1035,7 +1045,7 @@ end
         res.param_spill === nothing || log_param_spill(job, res.param_spill)
         res.levels_in_use = ptx.levels_in_use
         res.image = image
-        cache === nothing || cache.store(job, res)
+        cache === nothing || !final || cache.store(job, res)
         return res
     finally
         delete!(assembling_jobs, job)
