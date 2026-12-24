@@ -113,10 +113,12 @@ mutable struct CaptureScope
     # the kernels that were launched, in the order of their submission, if somebody wants
     # to know (see `record_launch!`)
     const launches::Union{Nothing,Vector{Any}}
+    # whether a kernel sets the size of a captured launch (see `launch_for_entries`)
+    sets_sizes::Bool
 
     function CaptureScope(stream::CuStream, ctx::CuContext; record_launches::Bool=false)
         scope = new(SCOPE_OPEN, stream, ctx, current_task(), Base.IdSet{Task}(),
-                    Threads.SpinLock(), ReentrantLock(), record_launches ? Any[] : nothing)
+                    Threads.SpinLock(), ReentrantLock(), record_launches ? Any[] : nothing, false)
         Threads.atomic_add!(capture_scopes, 1)
         finalizer(scope) do _
             Threads.atomic_sub!(capture_scopes, 1)

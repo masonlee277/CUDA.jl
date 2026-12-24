@@ -38,6 +38,12 @@ function cudaStreamDestroy(stream)
         stream)
 end
 
+function cudaGraphKernelNodeSetGridDim(node, gridDimension)
+    ccall("extern cudaGraphKernelNodeSetGridDim", llvmcall, cudaError_t,
+        (CUgraphDeviceNode, dim3),
+        node, gridDimension)
+end
+
 function cudaGetParameterBufferV2(func, gridDimension, blockDimension, sharedMemSize)
     ccall("extern cudaGetParameterBufferV2", llvmcall, Ptr{Cvoid},
         (Ptr{Cvoid}, dim3, dim3, UInt32),
