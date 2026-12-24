@@ -76,6 +76,10 @@ end
     @test occursin("div.approx.f32 \t%r30, %r1, %r10;", first(example_with_numbers("div.approx.f32 \t%r30, %r1, %r10;", Dict())))
     @test example_with_numbers("add.rn.f32 \t%r30, %r10, %r10;", Dict())[1] == TextOfKnownNumbers.example("add.rn.f32 \t%r30, %r10, %r10;")
 
+    # a sum or a product that `ptxas` may still fuse
+    @test CUDACore.rounds_as_it_likes("\tadd.f32 \t%r1, %r2, %r3;") && CUDACore.rounds_as_it_likes("\tmul.ftz.f32 \t%r1, %r2, %r3;")
+    @test !CUDACore.rounds_as_it_likes("\tadd.rn.f32 \t%r1, %r2, %r3;\n\tfma.rn.f32 \t%r1, %r2, %r3, %r4;\n\tadd.s32 \t%r1, %r2, %r3;")
+
     # approximate instructions don't meet a constant behind a choice, though everything else gets its numbers
     asm, _ = example_with_numbers("""
         setp.lt.f32 \t%p1, %r10, %r2;
@@ -192,6 +196,11 @@ end
         for p in (parameters(273.16f0), parameters(67.0f0, 1.0f0), parameters(3.0f0))
             @test same(results(false, p), results(true, p))
         end
+        # (and a number is really in the code: the reciprocal of 3 in place of a division)
+        code(on) = (argument_numbers[] = on; out = similar(x); p = parameters(3.0f0);
+                    sprint(io -> CUDA.@device_code_ptx io=io @cuda(threads=256, blocks=256, with_parameters!(out, x, p))))
+        by_a_third = r"mul\.rn\.f32\s+%r\d+, %r\d+, 0f3EAAAA"
+        @test occursin(by_a_third, code(true)) && !occursin(by_a_third, code(false))
 
         # integers that choose between two terms
         for parts in ((1, 1, 0), (0, Int32(1), 1), (1, 0, 2))

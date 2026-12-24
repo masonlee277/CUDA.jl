@@ -645,6 +645,13 @@ const INSTRUCTIONS_FOR_A_SPILL = 45
 is_worse(new, old) = new.warps < old.warps || new.instructions > old.instructions ||
                      (new.spilled - old.spilled) ÷ 4 * INSTRUCTIONS_FOR_A_SPILL > old.instructions - new.instructions
 
+# Whether `ptxas` may still fuse a product with a sum: with a number in one of them it could choose otherwise
+rounds_as_it_likes(asm) = occursin(r"(?<![\w.$%])(?:add|sub|mul|mad)(?:\.(?:ftz|sat))*\.f(?:32|64)\s", asm)
+
+# Whether the devices of this computer are of different kinds. A session has one kernel for all of them, and what one device computes
+# doesn't have to be what another one does
+has_other_chips() = functional() && !allequal(name(device) for device in devices())
+
 """
     with_known_numbers(job, ptx) -> (asm, final)
 
@@ -653,6 +660,7 @@ be asked first and there is none: then it is the kernel's own code, too.
 """
 function with_known_numbers(@nospecialize(job::CompilerJob), asm::String, entry::String, words)
     isempty(words) && return asm, true
+    (rounds_as_it_likes(asm) || has_other_chips()) && return asm, true
     found = find_known_numbers(asm, entry, (parameter, byte) -> get(words, (parameter, byte), nothing))
     found === nothing && return asm, true
     file, _ = run_ptxas(job, found.question.asm, String[])
