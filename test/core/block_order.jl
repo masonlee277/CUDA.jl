@@ -152,12 +152,12 @@ end
     code = ".visible .entry f(\n\t.param .u64 a\n)\n.maxnreg 64\n{\n\tret;\n}"
     log(bytes) = "ptxas info    : Function properties for f\n    $bytes bytes stack frame, $bytes bytes spill stores, $bytes bytes spill loads\n"
     @test with_next_limit(job_with(), code, log(0)) === nothing
-    @test with_next_limit(job_with(), code, log(16)) === nothing
+    @test with_next_limit(job_with(), code, log(24)) === nothing
     # the next limit, and none after the last
     limited(n) = replace(code, ".maxnreg 64" => ".maxnreg $n")
-    @test [with_next_limit(job_with(), limited(n), log(24)) for n in (48, 64, 80, 88, 96)] == [limited(n) for n in (80, 80, 96, 96, 128)]
-    @test with_next_limit(job_with(), limited(128), log(24)) == replace(code, ".maxnreg 64" => "")
+    @test [with_next_limit(job_with(), limited(n), log(28)) for n in (48, 64, 80, 88, 96)] == [limited(n) for n in (80, 80, 96, 96, 128)]
+    @test with_next_limit(job_with(), limited(128), log(28)) == replace(code, ".maxnreg 64" => "")
     # not one that the launch asked for, and nothing to take back without one
-    @test with_next_limit(job_with(maxregs=64), code, log(24)) === nothing
-    @test with_next_limit(job_with(), replace(code, ".maxnreg 64" => ""), log(24)) === nothing
+    @test with_next_limit(job_with(maxregs=64), code, log(28)) === nothing
+    @test with_next_limit(job_with(), replace(code, ".maxnreg 64" => ""), log(28)) === nothing
 end
