@@ -185,6 +185,7 @@ end
             ("abs.f32 \t%r3, %r1;\nneg.f32 \t%r4, %r3;\nmov.b32 \t%r2, %r4;", (minus_one,), (zero, one)),
             ("min.f32 \t%r3, %r1, $one;\nmax.f32 \t%r2, %r3, $minus_one;", (zero,), (one, minus_one, two)),
             ("cos.approx.f32 \t%r3, %r1;\nabs.f32 \t%r2, %r3;", ("0f3F000000",), (zero, one, two)), ("max.f32 \t%r3, %r1, $one;\nabs.f32 \t%r2, %r3;", (two,), (zero, one)),
+            ("max.f32 \t%r3, %r1, 0f3F000000;\ncvt.sat.f32.f32 \t%r2, %r3;", ("0f3F400000",), (zero, "0f3F000000", one)),
             # from two places, and from the round before: one way that tells it is enough
             ("abs.f32 \t%r2, %r1;\nld.global.f32 \t%r2, [%rd1];", (one,), (zero, minus_one, infinity)), ("abs.f32 \t%r2, %r1;\nmin.f32 \t%r2, %r2, $two;", (one,), (zero, minus_one, two)),
             ("ld.global.f32 \t%r3, [%rd1];\nmax.f32 \t%r2, %r3, $minus_one;\nsin.approx.f32 \t%r3, %r2;", (zero,), (one, minus_one, two)),
@@ -200,6 +201,8 @@ end
     # a choice between equal numbers decides a comparison behind it: the numbers go back. No range is wide enough for an equality
     @test CUDACore.comparisons_out_of_range(ptx_lines("setp.gt.f32 \t%p1, %r1, $one;\nselp.f32 \t%r2, $two, $two, %p1;\nsetp.lt.f32 \t%p2, %r2, $one;")) == [7, 8]
     @test CUDACore.comparisons_out_of_range(ptx_lines("selp.f32 \t%r2, $one, %r3, %p1;\nsetp.eq.f32 \t%p2, %r2, $two;")) == [6, 7]
+    # what isn't above 0 is limited to 0, so nothing but one number is left
+    @test [6, 7] ⊆ last(constants_for_approximates(ptx_lines("min.f32 \t%r2, 0f00000000, %r1;\ncvt.sat.f32.f32 \t%r3, %r2;\nrcp.approx.f32 \t%r4, %r3;"))[8])
     # a loop: from the second round on, `max` compares a sine with 3e38, and `ptxas` computes both sines (found in the review)
     @test 8 in CUDACore.comparisons_out_of_range(ptx_lines("ld.global.f32 \t%r1, [%rd1];\n\$L_1:\nmax.f32 \t%r2, 0f7F61B1E6, %r1;\nsin.approx.f32 \t%r3, %r2;\nst.global.f32 \t[%rd1], %r3;\nmov.b32 \t%r1, %r3;\nbra.uni \t\$L_1;"))
     @test isempty(CUDACore.comparisons_out_of_range(ptx_lines("ld.global.f32 \t%r2, [%rd1];\nld.global.f32 \t%r3, [%rd1+4];\nsetp.lt.f32 \t%p2, %r2, %r3;")))
