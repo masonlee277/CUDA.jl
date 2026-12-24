@@ -13,8 +13,8 @@
 #   number, but only once the device has compared both for each of the 2^32 numbers that `x` can be.
 #
 # As the instructions with known operands keep reading loaded numbers, `ptxas` finds no constant for them that it wasn't given here, see
-# [`constants_for_approximates`](@ref). There are ways that this doesn't see: `min(x, 2)` behind `x >= 2`, a comparison with infinity, or
-# three limits in a row. `ptxas` 13.5 makes a constant of none of these, nor of `x` behind `x == 2` (looked at in the machine code).
+# [`constants_for_approximates`](@ref). There are ways that this doesn't see: three limits in a row, or a copy of `x` between two limits or
+# comparisons. `ptxas` 13.5 makes a constant of neither, nor of `x` behind `x == 2` (looked at in the machine code).
 
 struct PTXInstruction
     line::Int
@@ -332,10 +332,9 @@ function put_known_numbers(found::KnownNumbers, answers)
         new = [get(changed, n, found.lines[n]) for n in eachindex(found.lines)]
         givers = Set{Int}()
         for (line, (always, through)) in constants_for_approximates(new)
-            always <= first(get(before, line, (-1, through))) && continue
             union!(givers, filter(l -> haskey(changed, l), through))
             # (it was one of several numbers, and is the only one now because of a branch)
-            line in keys(before) && union!(givers, (i.line for f in found.functions for i in f.instructions if root(i.opcode) == "bra" && haskey(changed, i.line)))
+            always > first(get(before, line, (true, through))) && union!(givers, (i.line for f in found.functions for i in f.instructions if root(i.opcode) == "bra" && haskey(changed, i.line)))
         end
         # behind `x <= known` and `x >= known`, `x` is a constant, as it is behind `x == known`
         union!(givers, filter(l -> haskey(changed, l), equalities_in_two_steps(new)))
@@ -405,13 +404,16 @@ function equalities_in_two_steps(lines)
     for f in read_functions(lines)
         comparisons = Dict{Tuple{String,Float32},Vector{Pair{Char,Int}}}()
         for i in f.instructions
-            m = match(r"^setp\.(eq|ne|lt|le|gt|ge|equ|neu|ltu|leu|gtu|geu)\..*f32$", i.opcode)
+            m = match(r"^(?:setp\.(eq|ne|lt|le|gt|ge|equ|neu|ltu|leu|gtu|geu)\..*|(min|max)(?:\..*)?\.)f32$", i.opcode)
             m === nothing && continue
             a, b = i.operands
             is_register(a) == is_register(b) && continue
-            direction = m[1][1] in "en" ? '=' : (m[1][1] == 'l') == is_register(a) ? '<' : '>'
             x, number = is_register(a) ? (a, b) : (b, a)
-            is_float(number) && push!(get!(() -> Pair{Char,Int}[], comparisons, (x, float_of(number) + 0.0f0)), direction => i.line)
+            is_float(number) || continue
+            # (behind `x >= 2`, `min(x, 2)` is 2, and what isn't below infinity is infinity)
+            isinf(float_of(number)) && push!(found, i.line)
+            direction = m[1] === nothing ? m[2][2] : m[1][1] in "en" ? '=' : (m[1][1] == 'l') == is_register(a) ? '<' : '>'
+            push!(get!(() -> Pair{Char,Int}[], comparisons, (x, float_of(number) + 0.0f0)), direction => i.line)
         end
         foreach(is -> allequal(first.(is)) || append!(found, last.(is)), values(comparisons))
     end

@@ -135,6 +135,17 @@ end
     @test occursin("@%p1 bra", first(example_with_numbers(behind_the_end, Dict("%p1" => false))))
     @test !occursin("@%p1 bra", first(example_with_numbers(behind_the_end, Dict("%p1" => true))))
 
+    # a number of ours isn't the second one of two that an approximate instruction can meet, either
+    beside_another = """
+        setp.gt.f32 \t%p1, %r10, 0f41200000;
+        setp.lt.f32 \t%p2, %r10, 0f40A00000;
+        selp.f32 \t%r11, 0f41300000, %r10, %p1;
+        selp.f32 \t%r12, %r2, %r11, %p2;
+        rcp.approx.f32 \t%r30, %r12;"""
+    @test first(example_with_numbers(beside_another, Dict())) == TextOfKnownNumbers.example(beside_another)
+    # (without the approximate instruction, it gets there)
+    @test occursin("selp.f32 \t%r12, 0f40000000, %r11, %p2;", first(example_with_numbers(replace(beside_another, "rcp.approx.f32 \t" => "abs.f32 \t"), Dict())))
+
     # what the reader has to see: a statement behind a label or a brace, and braces inside of a function
     reads(body) = only(read_functions(split(TextOfKnownNumbers.example(body), '\n')))
     @test !CUDACore.has_one_value(reads("mov.b32 \t%r11, %r1;\n\$L_1: mov.b32 \t%r11, %r10;"), "%r11")
@@ -158,6 +169,10 @@ ptx_lines(body) = split("header\n.visible .entry example(\n)\n{\n.reg .b32 %r<40
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.eq.f32 \t%p1, %r1, 0f43889333;\nsetp.lt.f32 \t%p2, %r1, 0f43889333;")) == [6, 7]
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f43889333;\nsetp.ge.f32 \t%p2, %r2, 0f43889333;\nsetp.ge.f32 \t%p3, %r1, 0f43889334;")) == []
     @test CUDACore.equalities_in_two_steps(ptx_lines("setp.le.f32 \t%p1, %r1, 0f00000000;\nsetp.ge.f32 \t%p2, %r1, 0f80000000;")) == [6, 7]      # 0 and -0
+    # a limit beside a comparison with the same number, and infinity
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.ge.f32 \t%p1, %r1, 0f40000000;\nmin.f32 \t%r2, %r1, 0f40000000;")) == [6, 7]
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.ge.f32 \t%p1, %r1, 0f40000000;\nmin.f32 \t%r2, %r1, 0f40000001;\nmin.f32 \t%r3, %r1, 0f40000001;")) == []
+    @test CUDACore.equalities_in_two_steps(ptx_lines("setp.geu.f32 \t%p1, %r1, 0f7F800000;")) == [6]
 end
 @testset "limits that leave one number" begin
     limited(a, b, first = "max", second = "min") = constants_for_approximates(ptx_lines("$first.f32 \t%r2, %r1, $a;\n$second.f32 \t%r3, %r2, $b;\nrcp.approx.f32 \t%r4, %r3;"))
