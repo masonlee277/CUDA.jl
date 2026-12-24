@@ -184,8 +184,9 @@ end
             ("add.rn.sat.f32 \t%r2, %r1, %r1;", ("0f3F000000",), (zero, one, two)), ("cvt.rn.f32.s32 \t%r2, %r1;", (), (minus_one, zero, two)),
             ("abs.f32 \t%r3, %r1;\nneg.f32 \t%r4, %r3;\nmov.b32 \t%r2, %r4;", (minus_one,), (zero, one)),
             ("min.f32 \t%r3, %r1, $one;\nmax.f32 \t%r2, %r3, $minus_one;", (zero,), (one, minus_one, two)),
-            # from two places, and from the round before
-            ("abs.f32 \t%r2, %r1;\nld.global.f32 \t%r2, [%rd1];", (zero, minus_one), (infinity,)), ("abs.f32 \t%r2, %r1;\nmin.f32 \t%r2, %r2, $two;", (one, two), (zero, minus_one)),
+            # from two places, and from the round before: one way that tells it is enough
+            ("abs.f32 \t%r2, %r1;\nld.global.f32 \t%r2, [%rd1];", (one,), (zero, minus_one, infinity)), ("abs.f32 \t%r2, %r1;\nmin.f32 \t%r2, %r2, $two;", (one,), (zero, minus_one, two)),
+            ("ld.global.f32 \t%r3, [%rd1];\nmax.f32 \t%r2, %r3, $minus_one;\nsin.approx.f32 \t%r3, %r2;", (zero,), (one, minus_one, two)),
             # numbers alone, whatever is made of them
             ("selp.f32 \t%r3, $one, $two, %p2;\nmul.rn.f32 \t%r2, %r3, $two;", (), (zero, one, two)))
         for number in inside, operands in ("%r2, $number", "$number, %r2")
@@ -198,6 +199,8 @@ end
     # a choice between equal numbers decides a comparison behind it: the numbers go back. No range is wide enough for an equality
     @test CUDACore.comparisons_out_of_range(ptx_lines("setp.gt.f32 \t%p1, %r1, $one;\nselp.f32 \t%r2, $two, $two, %p1;\nsetp.lt.f32 \t%p2, %r2, $one;")) == [7, 8]
     @test CUDACore.comparisons_out_of_range(ptx_lines("selp.f32 \t%r2, $one, %r3, %p1;\nsetp.eq.f32 \t%p2, %r2, $two;")) == [6, 7]
+    # a loop: from the second round on, `max` compares a sine with 3e38, and `ptxas` computes both sines (found in the review)
+    @test 8 in CUDACore.comparisons_out_of_range(ptx_lines("ld.global.f32 \t%r1, [%rd1];\n\$L_1:\nmax.f32 \t%r2, 0f7F61B1E6, %r1;\nsin.approx.f32 \t%r3, %r2;\nst.global.f32 \t[%rd1], %r3;\nmov.b32 \t%r1, %r3;\nbra.uni \t\$L_1;"))
     @test isempty(CUDACore.comparisons_out_of_range(ptx_lines("ld.global.f32 \t%r2, [%rd1];\nld.global.f32 \t%r3, [%rd1+4];\nsetp.lt.f32 \t%p2, %r2, %r3;")))
 end
 # (also through copies and choices. The first of each pair leaves one number, the second doesn't)
@@ -278,6 +281,7 @@ module RandomKernels
     # (the assembler may know in which range their results are)
     const ONE_OPERAND = ("mov.b32", "neg.f32", "abs.f32", "abs.f32", "sqrt.approx.f32", "ex2.approx.f32", "ex2.approx.f32", "sin.approx.f32", "cos.approx.f32", "cvt.sat.f32.f32",
                          "cvt.rn.f32.u32", "cvt.rn.f32.s32", "cvt.rmi.f32.f32")
+    const RESULTS_IN_A_RANGE = ("sin.approx.f32", "cos.approx.f32", "ex2.approx.f32", "sqrt.approx.f32")
     literal(x) = "0f" * uppercase(string(reinterpret(UInt32, x); base = 16, pad = 8))
 
     "The values of the three known numbers, and the lines of a kernel"
@@ -293,7 +297,7 @@ module RandomKernels
         for _ in 1:approximates
             x = next(); push!(lines, "ld.global.b32 \t$x, [%rd2+$(4(places += 1))];")
             for _ in 1:rand(rng, 2:6)
-                kind, y, p = rand(rng, 1:14), next(), predicate()
+                kind, y, p = rand(rng, 1:16), next(), predicate()
                 if kind <= 2
                     push!(lines, "$(rand(rng, ("min", "max"))).f32 \t$y, $x, $(number());")
                 elseif kind <= 5
@@ -304,6 +308,11 @@ module RandomKernels
                     push!(lines, "$(rand(rng, ONE_OPERAND)) \t$y, $x;", "st.global.b32 \t[%rd2+$(4(places += 1))], $y;")
                 elseif kind == 10
                     push!(lines, "fma.rn.f32 \t$y, $x, $(rand(rng, KNOWN)), $(number());")
+                elseif kind >= 15      # a short loop, of which the assembler makes copies: what the first round gets, the second has calculated
+                    limited, result, label = next(), next(), "\$L_$(last[])"
+                    push!(lines, "mov.b32 \t$y, $(rand(rng, (x, x, KNOWN...)));", "mov.b32 \t%r31, 0;", "$label:",
+                          "$(rand(rng, ("min", "max"))).f32 \t$limited, $(rand(rng, KNOWN)), $y;", "$(rand(rng, RESULTS_IN_A_RANGE)) \t$result, $limited;",
+                          "st.global.b32 \t[%rd2+$(4(places += 1))], $result;", "mov.b32 \t$y, $result;", "add.s32 \t%r31, %r31, 1;", "setp.lt.s32 \t%p10, %r31, 4;", "@%p10 bra \t$label;")
                 elseif kind == 13      # two questions about one number, joined
                     push!(lines, comparison("%p9", x), comparison("%p10", x), "$(rand(rng, ("and", "or"))).pred \t$p, %p9, %p10;",
                           "selp.f32 \t$y, $(rand(rng, KNOWN)), $(rand(rng, (x, literals...))), $p;")

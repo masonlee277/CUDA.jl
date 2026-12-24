@@ -470,12 +470,13 @@ function equalities_in_two_steps(lines)
 end
 
 # The lines that lead to a comparison whose answer the ranges of its two sides tell, as `cos(x) > 2` is never true, and `x < Inf` is only a question
-# about NaN: the comparison, and the limits and copies that the ranges come from. For an equality no range is wide enough
+# about NaN: the comparison, and the limits and copies that the ranges come from. For an equality no range is wide enough. One way through the code
+# is enough: `ptxas` makes copies of the rounds of a loop, and knows in each of them where the numbers of the round before come from
 function comparisons_out_of_range(lines)
     found = Set{Int}()
     for f in read_functions(lines)
         writers = writers_of_registers(f.instructions)
-        numbers = made_of_numbers(f, writers)
+        numbers = made_of_numbers(f.instructions)
         # (what `ptxas` knows about an integer isn't followed here, and neither what it makes of numbers alone: NaN is outside of everything)
         range = ranges_of_registers(f.instructions; of_integers = (NaN32, NaN32), numbers)
         range_of(o) = is_register(o) ? get(range, o, (-Inf32, Inf32)) : is_float(o) ? (float_of(o), float_of(o)) : (-Inf32, Inf32)
@@ -487,7 +488,7 @@ function comparisons_out_of_range(lines)
             pending = copy(i.operands)
             while !isempty(pending)
                 for w in get(writers, pop!(pending), ())
-                    (is_limit(w) || negates(w) || !isempty(copied_operands(w)) || all(in(numbers), w.results)) && !(w.line in found) || continue
+                    (is_limit(w) || negates(w) || !isempty(copied_operands(w)) || w.line in numbers) && !(w.line in found) || continue
                     push!(found, w.line); append!(pending, w.operands)
                 end
             end
@@ -504,13 +505,14 @@ function writers_of_registers(instructions)
     return writers
 end
 
-# The registers that get nothing but written numbers, and what is calculated from these alone, on all ways through the code. A choice can depend on anything
-function made_of_numbers(f::PTXFunction, writers)
-    found = setdiff!(Set(keys(writers)), f.opaque)
-    is_number(o) = is_literal(o) || o in found
+# The lines that calculate with nothing but written numbers, and with what is calculated from these alone, on some way through the code
+function made_of_numbers(instructions)
+    registers, found = Set{String}(), Set{Int}()
+    is_number(o) = is_literal(o) || o in registers
     makes(i) = is_pure(i) && all(is_number, root(i.opcode) == "selp" ? i.operands[1:2] : i.operands)
-    while (others = [r for r in found if !all(makes, writers[r])]; !isempty(others))
-        setdiff!(found, others)
+    while (more = [i for i in instructions if !(i.line in found) && makes(i)]; !isempty(more))
+        union!(found, (i.line for i in more))
+        foreach(i -> union!(registers, i.results), more)
     end
     return found
 end
@@ -521,7 +523,7 @@ negates(i::PTXInstruction) = i.opcode in ("neg.f32", "neg.ftz.f32")
 # The smallest and the largest result of an instruction, if its operands can be anything
 function range_of_results(i::PTXInstruction, of_integers, numbers)
     name = root(i.opcode)
-    any(in(numbers), i.results) && return (NaN32, NaN32)
+    i.line in numbers && return (NaN32, NaN32)
     name == "cvt" && occursin(r"\.f\d+\.[usb]\d+$", i.opcode) && return of_integers
     endswith(i.opcode, ".f32") && occursin(".sat.", i.opcode) && return (0f0, 1f0)
     name in ("sin", "cos", "tanh") && return (-1f0, 1f0)
@@ -529,8 +531,9 @@ function range_of_results(i::PTXInstruction, of_integers, numbers)
     return (-Inf32, Inf32)
 end
 
-# The smallest and the largest number that each register can have, from all places where it is written, as far as limits, copies and the kind of
-# instruction tell
+# The largest lower end and the smallest upper end of what each register can hold, over all places where it is written: the range on the way that
+# tells most. (Limits, copies and signs keep that: `max(x, 2)` moves both ends as it moves a number.) If the lower end isn't below the upper one,
+# there is a way with one number, or there are two ways that have no number in common. A choice is no such way: it can hold what either side holds
 function ranges_of_registers(instructions; of_integers = (-Inf32, Inf32), numbers = ())
     anything = (-Inf32, Inf32)
     range = Dict{String,Tuple{Float32,Float32}}()
@@ -538,7 +541,8 @@ function ranges_of_registers(instructions; of_integers = (-Inf32, Inf32), number
     # (`mov.b32` can have the bits of a number as an integer. A special register or an argument can be anything)
     range_of(o) = is_register(o) ? get(range, o, nothing) : is_float(o) ? only_one(float_of(o)) :
                   (bits = tryparse(Int64, o)) === nothing ? anything : only_one(reinterpret(Float32, bits % UInt32))
-    together(a, b) = a === nothing ? b : b === nothing ? a : (min(a[1], b[1]), max(a[2], b[2]))
+    on_two_ways(a, b) = a === nothing ? b : b === nothing ? a : (max(a[1], b[1]), min(a[2], b[2]))
+    either(a, b) = a === nothing ? b : b === nothing ? a : (min(a[1], b[1]), max(a[2], b[2]))
     written = Set(r for i in instructions for r in i.results)
     for i in instructions, o in i.operands      # (what nothing writes here, as an argument of a function, can be anything)
         is_register(o) && !(o in written) && (range[o] = anything)
@@ -548,19 +552,19 @@ function ranges_of_registers(instructions; of_integers = (-Inf32, Inf32), number
         for i in instructions
             limits = is_limit(i)
             ranges = map(range_of, limits || negates(i) ? i.operands : copied_operands(i))
-            new = isempty(ranges) ? range_of_results(i, of_integers, numbers) : !limits && !negates(i) ? foldl(together, ranges) : any(isnothing, ranges) ? nothing :
+            new = isempty(ranges) ? range_of_results(i, of_integers, numbers) : !limits && !negates(i) ? foldl(either, ranges) : any(isnothing, ranges) ? nothing :
                   negates(i) ? .-reverse(only(ranges)) :
                   (f = root(i.opcode) == "max" ? max : min; (f(ranges[1][1], ranges[2][1]), f(ranges[1][2], ranges[2][2])))
-            new === nothing || foreach(r -> range[r] = together(get(range, r, nothing), new), i.results)
+            new === nothing || foreach(r -> range[r] = on_two_ways(get(range, r, nothing), new), i.results)
         end
         isequal(range, before) && return range
     end
 end
 
-# The registers that limits leave one number for, as `min(max(x, 2), 1)` does, also with copies, choices and more limits on the way
+# The registers that limits leave one number for on some way, as `min(max(x, 2), 1)` does, also with copies, choices and more limits in between
 function limited_to_one_number(instructions)
     range = ranges_of_registers(instructions)
-    return Set(r for i in instructions if is_limit(i) for r in i.results if haskey(range, r) && range[r][1] == range[r][2])
+    return Set(r for i in instructions if is_limit(i) for r in i.results if haskey(range, r) && range[r][1] >= range[r][2])
 end
 
 """
